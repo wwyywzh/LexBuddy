@@ -1,0 +1,679 @@
+use anyhow::{bail, Context, Result};
+use encoding_rs::{Encoding, GBK, UTF_16LE, UTF_8};
+use flate2::read::ZlibDecoder;
+use regex::Regex;
+use ripemd::{Digest, Ripemd128};
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use crate::mdx::lzo::decompress_lzo1x;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordBlockMeta {
+    pub file_offset: u64,
+    pub comp_size: u64,
+    pub decomp_size: u64,
+    pub decomp_offset: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedMdictHeader {
+    pub title: String,
+    pub description: String,
+    pub encoding: String,
+    pub version: f32,
+    pub encrypt: u32,
+    pub is_mdd: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexedKeyEntry {
+    pub key: String,
+    pub offset: u64,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedMdictIndex {
+    pub header: ParsedMdictHeader,
+    pub entries: Vec<IndexedKeyEntry>,
+    pub record_blocks: Vec<RecordBlockMeta>,
+}
+
+/// Fast-decrypt used by MDict v2.0 encrypted key-block-info buffers.
+pub fn fast_decrypt(data: &mut [u8], key: &[u8]) {
+    let mut previous: u8 = 0x36;
+    for (i, b) in data.iter_mut().enumerate() {
+        let orig = *b;
+        let swapped = orig.rotate_left(4);
+        *b = swapped ^ previous ^ (i as u8) ^ key[i % key.len()];
+        previous = orig;
+    }
+}
+
+fn read_u32_be<R: Read>(r: &mut R) -> Result<u32> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf)?;
+    Ok(u32::from_be_bytes(buf))
+}
+
+fn read_u64_be<R: Read>(r: &mut R) -> Result<u64> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf)?;
+    Ok(u64::from_be_bytes(buf))
+}
+
+fn read_num_be<R: Read>(r: &mut R, width: usize) -> Result<u64> {
+    if width == 8 {
+        read_u64_be(r)
+    } else {
+        Ok(read_u32_be(r)? as u64)
+    }
+}
+
+fn read_num_from_slice(slice: &[u8], pos: &mut usize, width: usize) -> Result<u64> {
+    if *pos + width > slice.len() {
+        bail!("Unexpected EOF reading {}-byte integer", width);
+    }
+    let val = if width == 8 {
+        u64::from_be_bytes(slice[*pos..*pos + 8].try_into().unwrap())
+    } else {
+        u32::from_be_bytes(slice[*pos..*pos + 4].try_into().unwrap()) as u64
+    };
+    *pos += width;
+    Ok(val)
+}
+
+fn decompress_block(block: &[u8], expected_decomp_size: usize) -> Result<Vec<u8>> {
+    if block.len() < 8 {
+        bail!("MDict compressed block too small ({} bytes)", block.len());
+    }
+    let comp_type = u32::from_le_bytes(block[0..4].try_into().unwrap());
+    // bytes 4..8 are Adler-32 checksum of uncompressed data
+    let payload = &block[8..];
+    match comp_type {
+        0 => Ok(payload.to_vec()),
+        1 => decompress_lzo1x(payload, expected_decomp_size),
+        2 => {
+            let mut decoder = ZlibDecoder::new(payload);
+            let mut out = Vec::with_capacity(expected_decomp_size.min(32 * 1024 * 1024));
+            decoder
+                .read_to_end(&mut out)
+                .context("Failed to zlib-decompress MDict block")?;
+            Ok(out)
+        }
+        other => bail!("Unsupported MDict compression type: {}", other),
+    }
+}
+
+fn decode_text(bytes: &[u8], encoding_name: &str) -> String {
+    let enc_upper = encoding_name.to_ascii_uppercase();
+    if enc_upper.contains("UTF-16") || enc_upper == "UTF16" {
+        let (cow, _, _) = UTF_16LE.decode(bytes);
+        cow.into_owned()
+    } else if enc_upper.contains("GBK") || enc_upper.contains("GB2312") || enc_upper.contains("GB18030") {
+        let (cow, _, _) = GBK.decode(bytes);
+        cow.into_owned()
+    } else if let Some(enc) = Encoding::for_label(encoding_name.as_bytes()) {
+        let (cow, _, _) = enc.decode(bytes);
+        cow.into_owned()
+    } else {
+        let (cow, _, _) = UTF_8.decode(bytes);
+        cow.into_owned()
+    }
+}
+
+fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
+    let pattern = format!(r#"(?i)\b{}\s*=\s*"([^"]*)""#, regex::escape(attr));
+    let re = Regex::new(&pattern).ok()?;
+    let cap = re.captures(xml)?;
+    let raw = cap.get(1)?.as_str();
+    Some(
+        raw.replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
+    )
+}
+
+/// Parse an `.mdx` or `.mdd` file completely into its keyword index and record block table.
+/// This only decompresses the keyword index (fast) and never decompresses the record bodies.
+pub fn parse_mdict_index(path: &Path, is_mdd: bool) -> Result<ParsedMdictIndex> {
+    let mut file = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
+
+    // 1. Header XML
+    let header_len = read_u32_be(&mut file)? as usize;
+    if header_len == 0 || header_len > 16 * 1024 * 1024 {
+        bail!("Invalid MDict header length: {}", header_len);
+    }
+    let mut header_bytes = vec![0u8; header_len];
+    file.read_exact(&mut header_bytes)?;
+    let _header_adler = read_u32_be(&mut file)?;
+
+    let (header_xml_cow, _, _) = UTF_16LE.decode(&header_bytes);
+    let header_xml = header_xml_cow.trim_end_matches('\0');
+
+    let version: f32 = extract_xml_attr(header_xml, "GeneratedByEngineVersion")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(2.0);
+    let encrypt: u32 = extract_xml_attr(header_xml, "Encrypted")
+        .and_then(|v| {
+            let trimmed = v.trim();
+            if trimmed.eq_ignore_ascii_case("yes") {
+                Some(1)
+            } else if trimmed.eq_ignore_ascii_case("no") || trimmed.is_empty() {
+                Some(0)
+            } else {
+                trimmed.parse().ok()
+            }
+        })
+        .unwrap_or(0);
+
+    if (encrypt & 1) != 0 {
+        bail!("This MDict file uses passcode encryption (Encrypted=1), which is not supported.");
+    }
+
+    let encoding = if is_mdd {
+        "UTF-16".to_string()
+    } else {
+        extract_xml_attr(header_xml, "Encoding")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "UTF-8".to_string())
+    };
+
+    let fallback_title = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Untitled Dictionary".to_string());
+    let title = extract_xml_attr(header_xml, "Title")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Title (No HTML code allowed)"))
+        .unwrap_or(fallback_title);
+    let description = extract_xml_attr(header_xml, "Description")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    let header = ParsedMdictHeader {
+        title,
+        description,
+        encoding: encoding.clone(),
+        version,
+        encrypt,
+        is_mdd,
+    };
+
+    let num_width: usize = if version >= 2.0 { 8 } else { 4 };
+    let is_utf16 = encoding.to_ascii_uppercase().contains("UTF-16")
+        || encoding.to_ascii_uppercase() == "UTF16";
+
+    // 2. Key section header
+    let num_key_blocks = read_num_be(&mut file, num_width)?;
+    let _num_entries = read_num_be(&mut file, num_width)?;
+    let key_block_info_decomp_size = if version >= 2.0 {
+        read_num_be(&mut file, num_width)? as usize
+    } else {
+        0
+    };
+    let key_block_info_size = read_num_be(&mut file, num_width)? as usize;
+    let key_block_size = read_num_be(&mut file, num_width)? as usize;
+    if version >= 2.0 {
+        let _key_header_checksum = read_u32_be(&mut file)?;
+    }
+
+    // 3. Key block info table
+    let mut key_block_info_raw = vec![0u8; key_block_info_size];
+    file.read_exact(&mut key_block_info_raw)?;
+
+    let key_block_info_bytes = if version >= 2.0 {
+        if (encrypt & 2) != 0 {
+            if key_block_info_raw.len() < 8 {
+                bail!("Encrypted key block info too short");
+            }
+            let mut hasher = Ripemd128::new();
+            hasher.update(&key_block_info_raw[4..8]);
+            hasher.update([0x95u8, 0x36, 0x00, 0x00]);
+            let key = hasher.finalize();
+            fast_decrypt(&mut key_block_info_raw[8..], &key);
+        }
+        decompress_block(&key_block_info_raw, key_block_info_decomp_size)?
+    } else {
+        key_block_info_raw
+    };
+
+    let mut key_block_sizes: Vec<(u64, u64)> = Vec::with_capacity(num_key_blocks as usize);
+    let mut pos = 0usize;
+    let text_term_units: usize = if version >= 2.0 { 1 } else { 0 };
+    let unit_bytes: usize = if is_utf16 { 2 } else { 1 };
+
+    for _ in 0..num_key_blocks {
+        let _block_entries = read_num_from_slice(&key_block_info_bytes, &mut pos, num_width)?;
+        let first_len = if version >= 2.0 {
+            if pos + 2 > key_block_info_bytes.len() {
+                bail!("Truncated key block info (first_len)");
+            }
+            let v = u16::from_be_bytes([key_block_info_bytes[pos], key_block_info_bytes[pos + 1]]) as usize;
+            pos += 2;
+            v
+        } else {
+            if pos + 1 > key_block_info_bytes.len() {
+                bail!("Truncated key block info (v1 first_len)");
+            }
+            let v = key_block_info_bytes[pos] as usize;
+            pos += 1;
+            v
+        };
+        pos += (first_len + text_term_units) * unit_bytes;
+
+        let last_len = if version >= 2.0 {
+            if pos + 2 > key_block_info_bytes.len() {
+                bail!("Truncated key block info (last_len)");
+            }
+            let v = u16::from_be_bytes([key_block_info_bytes[pos], key_block_info_bytes[pos + 1]]) as usize;
+            pos += 2;
+            v
+        } else {
+            if pos + 1 > key_block_info_bytes.len() {
+                bail!("Truncated key block info (v1 last_len)");
+            }
+            let v = key_block_info_bytes[pos] as usize;
+            pos += 1;
+            v
+        };
+        pos += (last_len + text_term_units) * unit_bytes;
+
+        let comp_size = read_num_from_slice(&key_block_info_bytes, &mut pos, num_width)?;
+        let decomp_size = read_num_from_slice(&key_block_info_bytes, &mut pos, num_width)?;
+        key_block_sizes.push((comp_size, decomp_size));
+    }
+
+    // 4. Read and parse all key blocks
+    let mut all_key_blocks = vec![0u8; key_block_size];
+    file.read_exact(&mut all_key_blocks)?;
+
+    let mut raw_entries: Vec<(u64, String)> = Vec::new();
+    let mut kb_offset = 0usize;
+    for (comp_size, decomp_size) in key_block_sizes {
+        let cs = comp_size as usize;
+        if kb_offset + cs > all_key_blocks.len() {
+            bail!("Key block out of bounds");
+        }
+        let decomp = decompress_block(&all_key_blocks[kb_offset..kb_offset + cs], decomp_size as usize)?;
+        kb_offset += cs;
+
+        let mut p = 0usize;
+        while p < decomp.len() {
+            let record_offset = read_num_from_slice(&decomp, &mut p, num_width)?;
+            let key_start = p;
+            if is_utf16 {
+                while p + 1 < decomp.len() && !(decomp[p] == 0 && decomp[p + 1] == 0) {
+                    p += 2;
+                }
+                let word = decode_text(&decomp[key_start..p], &encoding);
+                p = (p + 2).min(decomp.len());
+                raw_entries.push((record_offset, word));
+            } else {
+                while p < decomp.len() && decomp[p] != 0 {
+                    p += 1;
+                }
+                let word = decode_text(&decomp[key_start..p], &encoding);
+                p = (p + 1).min(decomp.len());
+                raw_entries.push((record_offset, word));
+            }
+        }
+    }
+
+    // 5. Record block header & metadata table (no body decompression!)
+    let num_record_blocks = read_num_be(&mut file, num_width)?;
+    let _record_num_entries = read_num_be(&mut file, num_width)?;
+    let _record_block_info_size = read_num_be(&mut file, num_width)?;
+    let _record_block_total_size = read_num_be(&mut file, num_width)?;
+
+    let mut block_pairs = Vec::with_capacity(num_record_blocks as usize);
+    for _ in 0..num_record_blocks {
+        let comp_size = read_num_be(&mut file, num_width)?;
+        let decomp_size = read_num_be(&mut file, num_width)?;
+        block_pairs.push((comp_size, decomp_size));
+    }
+
+    let mut cur_file_offset = file.stream_position()?;
+    let mut cur_decomp_offset = 0u64;
+    let mut record_blocks = Vec::with_capacity(block_pairs.len());
+    for (comp_size, decomp_size) in block_pairs {
+        record_blocks.push(RecordBlockMeta {
+            file_offset: cur_file_offset,
+            comp_size,
+            decomp_size,
+            decomp_offset: cur_decomp_offset,
+        });
+        cur_file_offset += comp_size;
+        cur_decomp_offset += decomp_size;
+    }
+
+    // Compute exact record lengths from adjacent offsets
+    let total_decomp_size = cur_decomp_offset;
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for i in 0..raw_entries.len() {
+        let (offset, ref key) = raw_entries[i];
+        let next_offset = if i + 1 < raw_entries.len() {
+            raw_entries[i + 1].0
+        } else {
+            total_decomp_size
+        };
+        let length = next_offset.saturating_sub(offset);
+        entries.push(IndexedKeyEntry {
+            key: key.clone(),
+            offset,
+            length,
+        });
+    }
+
+    Ok(ParsedMdictIndex {
+        header,
+        entries,
+        record_blocks,
+    })
+}
+
+/// On-demand read of a single record slice from `.mdx` or `.mdd` by seeking directly to the
+/// compressed record block(s) containing `[record_offset, record_offset + record_length)`.
+pub fn read_record_bytes(
+    path: &Path,
+    record_blocks: &[RecordBlockMeta],
+    record_offset: u64,
+    record_length: u64,
+) -> Result<Vec<u8>> {
+    if record_length == 0 || record_blocks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Binary search for the first block where decomp_offset + decomp_size > record_offset
+    let mut block_idx = match record_blocks.binary_search_by(|b| {
+        if b.decomp_offset + b.decomp_size <= record_offset {
+            std::cmp::Ordering::Less
+        } else if b.decomp_offset > record_offset {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    }) {
+        Ok(i) => i,
+        Err(_) => bail!("Record offset {} out of range", record_offset),
+    };
+
+    let mut file = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
+    let mut result = Vec::with_capacity(record_length as usize);
+    let mut remaining = record_length as usize;
+    let mut current_pos = record_offset;
+
+    while remaining > 0 && block_idx < record_blocks.len() {
+        let blk = &record_blocks[block_idx];
+        file.seek(SeekFrom::Start(blk.file_offset))?;
+        let mut comp_buf = vec![0u8; blk.comp_size as usize];
+        file.read_exact(&mut comp_buf)?;
+        let decomp = decompress_block(&comp_buf, blk.decomp_size as usize)?;
+
+        let local_start = (current_pos - blk.decomp_offset) as usize;
+        if local_start >= decomp.len() {
+            break;
+        }
+        let avail = decomp.len() - local_start;
+        let take = avail.min(remaining);
+        result.extend_from_slice(&decomp[local_start..local_start + take]);
+        remaining -= take;
+        current_pos += take as u64;
+        block_idx += 1;
+    }
+
+    Ok(result)
+}
+
+/// Read an HTML definition from an `.mdx` file and decode its text encoding.
+pub fn read_mdx_entry_html(
+    path: &Path,
+    record_blocks: &[RecordBlockMeta],
+    encoding: &str,
+    record_offset: u64,
+    record_length: u64,
+) -> Result<String> {
+    let bytes = read_record_bytes(path, record_blocks, record_offset, record_length)?;
+    let text = decode_text(&bytes, encoding);
+    Ok(text.trim_end_matches('\0').to_string())
+}
+
+/// Detect `@@@LINK=<target>` redirect entries used widely across MDict dictionaries.
+pub fn extract_mdx_link_target(html: &str) -> Option<String> {
+    let trimmed = html.trim();
+    if let Some(rest) = trimmed.strip_prefix("@@@LINK=") {
+        let target = rest.trim();
+        if !target.is_empty() {
+            return Some(target.to_string());
+        }
+    }
+    None
+}
+
+pub fn mdd_protocol_base(dict_id: i64) -> String {
+    #[cfg(windows)]
+    {
+        format!("http://mdd.localhost/{}/", dict_id)
+    }
+    #[cfg(not(windows))]
+    {
+        format!("mdd://localhost/{}/", dict_id)
+    }
+}
+
+/// Rewrite relative asset URLs, `sound://` links, and `entry://` links inside MDX HTML so
+/// they stream cleanly from our custom `mdd` protocol.
+pub fn rewrite_mdx_html(raw_html: &str, dict_id: i64) -> String {
+    let base = mdd_protocol_base(dict_id);
+
+    // 1. Rewrite sound:// links -> clickable data-lex-sound attribute
+    let re_sound = Regex::new(r#"(?i)href\s*=\s*["']sound://([^"']+)["']"#).unwrap();
+    let html = re_sound.replace_all(raw_html, |caps: &regex::Captures| {
+        let clean = caps[1].trim_start_matches('/').replace('\\', "/");
+        format!(r#"href="javascript:void(0)" data-lex-sound="{}{}""#, base, clean)
+    });
+
+    // 2. Rewrite entry:// links -> clickable data-lex-entry attribute
+    let re_entry = Regex::new(r#"(?i)href\s*=\s*["']entry://([^"'#]+)(?:#[^"']*)?["']"#).unwrap();
+    let html = re_entry.replace_all(&html, |caps: &regex::Captures| {
+        let word = caps[1].trim();
+        format!(r#"href="javascript:void(0)" data-lex-entry="{}""#, word)
+    });
+
+    // 3. Rewrite relative src="..." / href="..." (excluding http/https/data/javascript/mdd/#)
+    let re_asset = Regex::new(r#"(?i)\b(src|href)\s*=\s*["']([^"']+)["']"#).unwrap();
+    let html = re_asset.replace_all(&html, |caps: &regex::Captures| {
+        let attr = &caps[1];
+        let val = caps[2].trim();
+        let lower = val.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("data:")
+            || lower.starts_with("javascript:")
+            || lower.starts_with("mdd://")
+            || lower.starts_with('#')
+            || lower.starts_with("mailto:")
+        {
+            return caps[0].to_string();
+        }
+        let cleaned = val
+            .strip_prefix("file://")
+            .unwrap_or(val)
+            .trim_start_matches('/')
+            .replace('\\', "/");
+        format!(r#"{}="{}{}""#, attr, base, cleaned)
+    });
+
+    html.into_owned()
+}
+
+/// Helper to build a valid synthetic MDict v2.0 file (for testing).
+#[cfg(test)]
+pub fn build_synthetic_mdict_v2(
+    title: &str,
+    is_mdd: bool,
+    items: &[(&str, &[u8])],
+) -> Result<Vec<u8>> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let mut out = Vec::new();
+
+    // 1. Header XML (UTF-16LE)
+    let enc = if is_mdd { "UTF-16" } else { "UTF-8" };
+    let xml = format!(
+        r#"<Dictionary GeneratedByEngineVersion="2.0" Encrypted="0" Encoding="{}" Title="{}" Description="Synthetic Test Dict"/>{}"#,
+        enc, title, "\0"
+    );
+    let header_bytes: Vec<u8> = xml.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    out.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&0u32.to_be_bytes()); // adler32 placeholder
+
+    // Build uncompressed record payload + key entries
+    let mut record_payload = Vec::new();
+    let mut key_block_plain = Vec::new();
+    for (k, v) in items {
+        let offset = record_payload.len() as u64;
+        record_payload.extend_from_slice(v);
+        key_block_plain.extend_from_slice(&offset.to_be_bytes());
+        if is_mdd {
+            for u in k.encode_utf16() {
+                key_block_plain.extend_from_slice(&u.to_le_bytes());
+            }
+            key_block_plain.extend_from_slice(&[0u8, 0u8]);
+        } else {
+            key_block_plain.extend_from_slice(k.as_bytes());
+            key_block_plain.push(0);
+        }
+    }
+
+    let compress_zlib = |data: &[u8]| -> Result<Vec<u8>> {
+        let mut block = Vec::new();
+        block.extend_from_slice(&2u32.to_le_bytes()); // zlib type 2
+        block.extend_from_slice(&0u32.to_le_bytes()); // checksum placeholder
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data)?;
+        block.extend_from_slice(&enc.finish()?);
+        Ok(block)
+    };
+
+    let key_block_comp = compress_zlib(&key_block_plain)?;
+
+    // Build key block info plain
+    let first_word = items.first().map(|x| x.0).unwrap_or("");
+    let last_word = items.last().map(|x| x.0).unwrap_or("");
+    let mut kbi_plain = Vec::new();
+    kbi_plain.extend_from_slice(&(items.len() as u64).to_be_bytes());
+    let write_kbi_word = |buf: &mut Vec<u8>, w: &str| {
+        if is_mdd {
+            let units: Vec<u16> = w.encode_utf16().collect();
+            buf.extend_from_slice(&(units.len() as u16).to_be_bytes());
+            for u in units {
+                buf.extend_from_slice(&u.to_le_bytes());
+            }
+            buf.extend_from_slice(&[0u8, 0u8]);
+        } else {
+            buf.extend_from_slice(&(w.len() as u16).to_be_bytes());
+            buf.extend_from_slice(w.as_bytes());
+            buf.push(0);
+        }
+    };
+    write_kbi_word(&mut kbi_plain, first_word);
+    write_kbi_word(&mut kbi_plain, last_word);
+    kbi_plain.extend_from_slice(&(key_block_comp.len() as u64).to_be_bytes());
+    kbi_plain.extend_from_slice(&(key_block_plain.len() as u64).to_be_bytes());
+
+    let kbi_comp = compress_zlib(&kbi_plain)?;
+
+    // 2. Key header (5 * u64 + u32 checksum)
+    out.extend_from_slice(&1u64.to_be_bytes()); // num_key_blocks
+    out.extend_from_slice(&(items.len() as u64).to_be_bytes());
+    out.extend_from_slice(&(kbi_plain.len() as u64).to_be_bytes());
+    out.extend_from_slice(&(kbi_comp.len() as u64).to_be_bytes());
+    out.extend_from_slice(&(key_block_comp.len() as u64).to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+
+    // 3. Key block info + key block
+    out.extend_from_slice(&kbi_comp);
+    out.extend_from_slice(&key_block_comp);
+
+    // 4. Record section
+    let rec_block_comp = compress_zlib(&record_payload)?;
+    out.extend_from_slice(&1u64.to_be_bytes()); // num_record_blocks
+    out.extend_from_slice(&(items.len() as u64).to_be_bytes());
+    out.extend_from_slice(&16u64.to_be_bytes()); // record_block_info_size
+    out.extend_from_slice(&(rec_block_comp.len() as u64).to_be_bytes());
+    out.extend_from_slice(&(rec_block_comp.len() as u64).to_be_bytes());
+    out.extend_from_slice(&(record_payload.len() as u64).to_be_bytes());
+    out.extend_from_slice(&rec_block_comp);
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn test_parse_and_read_synthetic_mdx_and_mdd() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lexbuddy_mdx_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        // Synthetic MDX
+        let mdx_path = dir.join("sample.mdx");
+        let mdx_bytes = build_synthetic_mdict_v2(
+            "Sample Oxford",
+            false,
+            &[
+                ("ephemeral", b"<div class='def'><img src='/icon.png'/><a href='sound://us/ephemeral.mp3'>US</a> Lasting a short time.</div>\0"),
+                ("fleeting", b"@@@LINK=ephemeral\0"),
+            ],
+        )?;
+        fs::write(&mdx_path, mdx_bytes)?;
+
+        let parsed = parse_mdict_index(&mdx_path, false)?;
+        assert_eq!(parsed.header.title, "Sample Oxford");
+        assert_eq!(parsed.entries.len(), 2);
+
+        let e0 = &parsed.entries[0];
+        assert_eq!(e0.key, "ephemeral");
+        let html = read_mdx_entry_html(&mdx_path, &parsed.record_blocks, &parsed.header.encoding, e0.offset, e0.length)?;
+        assert!(html.contains("Lasting a short time."));
+
+        let rewritten = rewrite_mdx_html(&html, 42);
+        let expected_base = mdd_protocol_base(42);
+        assert!(rewritten.contains(&format!("{}icon.png", expected_base)));
+        assert!(rewritten.contains(&format!(r#"data-lex-sound="{}us/ephemeral.mp3""#, expected_base)));
+
+        let e1 = &parsed.entries[1];
+        let link_html = read_mdx_entry_html(&mdx_path, &parsed.record_blocks, &parsed.header.encoding, e1.offset, e1.length)?;
+        assert_eq!(extract_mdx_link_target(&link_html).as_deref(), Some("ephemeral"));
+
+        // Synthetic MDD
+        let mdd_path = dir.join("sample.mdd");
+        let fake_png = b"\x89PNG\r\n\x1a\nTEST";
+        let mdd_bytes = build_synthetic_mdict_v2(
+            "Sample MDD",
+            true,
+            &[(r"\icon.png", fake_png)],
+        )?;
+        fs::write(&mdd_path, mdd_bytes)?;
+
+        let mdd_parsed = parse_mdict_index(&mdd_path, true)?;
+        assert_eq!(mdd_parsed.entries.len(), 1);
+        assert_eq!(mdd_parsed.entries[0].key, r"\icon.png");
+        let res = read_record_bytes(&mdd_path, &mdd_parsed.record_blocks, mdd_parsed.entries[0].offset, mdd_parsed.entries[0].length)?;
+        assert_eq!(res, fake_png);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}

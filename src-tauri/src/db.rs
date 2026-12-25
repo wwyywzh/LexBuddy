@@ -1,0 +1,787 @@
+use anyhow::{bail, Context, Result};
+use chrono::Utc;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use crate::mdx::parser::{
+    extract_mdx_link_target, parse_mdict_index, read_mdx_entry_html, read_record_bytes,
+    rewrite_mdx_html, RecordBlockMeta,
+};
+use crate::paths::AppPaths;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DictionaryInfo {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub mdx_path: String,
+    pub mdd_count: usize,
+    pub is_relative: bool,
+    pub enabled: bool,
+    pub sort_order: i64,
+    pub entry_count: i64,
+    pub file_size: i64,
+    pub indexed_at: String,
+    pub file_exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuggestionItem {
+    pub word: String,
+    pub dict_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DefinitionResult {
+    pub dict_id: i64,
+    pub dict_name: String,
+    pub word: String,
+    pub redirected_from: Option<String>,
+    pub html: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryItem {
+    pub word: String,
+    pub count: i64,
+    pub last_looked_up: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VocabItem {
+    pub word: String,
+    pub note: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MddMeta {
+    stored_path: String,
+    is_relative: bool,
+    record_blocks: Vec<RecordBlockMeta>,
+}
+
+pub struct Database {
+    conn: Mutex<Connection>,
+    paths: AppPaths,
+}
+
+impl Database {
+    pub fn open(paths: AppPaths) -> Result<Self> {
+        let conn = Connection::open(&paths.db_path)
+            .with_context(|| format!("Failed to open SQLite DB at {}", paths.db_path.display()))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA temp_store = MEMORY;
+
+            CREATE TABLE IF NOT EXISTS dictionaries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                mdx_path TEXT NOT NULL UNIQUE,
+                is_relative INTEGER NOT NULL DEFAULT 0,
+                encoding TEXT NOT NULL DEFAULT 'UTF-8',
+                record_blocks_json TEXT NOT NULL,
+                mdd_meta_json TEXT NOT NULL DEFAULT '[]',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                entry_count INTEGER NOT NULL DEFAULT 0,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                indexed_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dict_id INTEGER NOT NULL REFERENCES dictionaries(id) ON DELETE CASCADE,
+                word TEXT NOT NULL,
+                word_lower TEXT NOT NULL,
+                record_offset INTEGER NOT NULL,
+                record_length INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_entries_word_lower ON entries(word_lower, dict_id);
+
+            CREATE TABLE IF NOT EXISTS mdd_resources (
+                dict_id INTEGER NOT NULL REFERENCES dictionaries(id) ON DELETE CASCADE,
+                mdd_index INTEGER NOT NULL,
+                key_lower TEXT NOT NULL,
+                record_offset INTEGER NOT NULL,
+                record_length INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_mdd_lookup ON mdd_resources(dict_id, key_lower);
+
+            CREATE TABLE IF NOT EXISTS history (
+                word TEXT PRIMARY KEY,
+                count INTEGER NOT NULL DEFAULT 1,
+                last_looked_up TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS vocab (
+                word TEXT PRIMARY KEY,
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ai_cache (
+                query_key TEXT PRIMARY KEY,
+                query_text TEXT NOT NULL,
+                model TEXT NOT NULL,
+                response_md TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            ",
+        )?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+            paths,
+        })
+    }
+
+    /// Discover companion `.mdd` files (e.g., `foo.mdd`, `foo.1.mdd`, `foo.2.mdd`) next to an `.mdx`.
+    fn find_companion_mdds(mdx_path: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let Some(parent) = mdx_path.parent() else {
+            return found;
+        };
+        let Some(stem) = mdx_path.file_stem().and_then(|s| s.to_str()) else {
+            return found;
+        };
+
+        let primary = parent.join(format!("{}.mdd", stem));
+        if primary.is_file() {
+            found.push(primary);
+        }
+        for idx in 1..=16 {
+            let numbered = parent.join(format!("{}.{}.mdd", stem, idx));
+            if numbered.is_file() {
+                found.push(numbered);
+            } else {
+                break;
+            }
+        }
+        found
+    }
+
+    /// Import an `.mdx` dictionary (and any companion `.mdd` files) into the SQLite index.
+    pub fn import_mdx(&self, mdx_path: &Path) -> Result<DictionaryInfo> {
+        if !mdx_path.is_file() {
+            bail!("File does not exist: {}", mdx_path.display());
+        }
+        let abs_mdx = fs::canonicalize(mdx_path).unwrap_or_else(|_| mdx_path.to_path_buf());
+        let (stored_mdx, is_relative) = self.paths.to_stored_path(&abs_mdx);
+        let file_size = fs::metadata(&abs_mdx).map(|m| m.len() as i64).unwrap_or(0);
+
+        let parsed = parse_mdict_index(&abs_mdx, false)?;
+        let record_blocks_json = serde_json::to_string(&parsed.record_blocks)?;
+
+        // Parse companion MDD files
+        let companion_mdds = Self::find_companion_mdds(&abs_mdx);
+        let mut mdd_metas: Vec<MddMeta> = Vec::new();
+        let mut mdd_entries_all: Vec<(usize, Vec<crate::mdx::parser::IndexedKeyEntry>)> = Vec::new();
+        for (idx, mdd_path) in companion_mdds.iter().enumerate() {
+            if let Ok(mdd_parsed) = parse_mdict_index(mdd_path, true) {
+                let (mdd_stored, mdd_rel) = self.paths.to_stored_path(mdd_path);
+                mdd_metas.push(MddMeta {
+                    stored_path: mdd_stored,
+                    is_relative: mdd_rel,
+                    record_blocks: mdd_parsed.record_blocks,
+                });
+                mdd_entries_all.push((idx, mdd_parsed.entries));
+            }
+        }
+        let mdd_meta_json = serde_json::to_string(&mdd_metas)?;
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        // Replace existing entry if same mdx_path was previously imported
+        let existing_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM dictionaries WHERE mdx_path = ?1",
+                params![stored_mdx],
+                |row| row.get(0),
+            )
+            .ok();
+
+        if let Some(old_id) = existing_id {
+            tx.execute("DELETE FROM dictionaries WHERE id = ?1", params![old_id])?;
+        }
+
+        let next_order: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM dictionaries",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO dictionaries (
+                name, description, mdx_path, is_relative, encoding,
+                record_blocks_json, mdd_meta_json, enabled, sort_order,
+                entry_count, file_size, indexed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11)",
+            params![
+                parsed.header.title,
+                parsed.header.description,
+                stored_mdx,
+                if is_relative { 1 } else { 0 },
+                parsed.header.encoding,
+                record_blocks_json,
+                mdd_meta_json,
+                next_order,
+                parsed.entries.len() as i64,
+                file_size,
+                now
+            ],
+        )?;
+        let dict_id = tx.last_insert_rowid();
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO entries (dict_id, word, word_lower, record_offset, record_length)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for entry in &parsed.entries {
+                let trimmed = entry.key.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                stmt.execute(params![
+                    dict_id,
+                    trimmed,
+                    trimmed.to_lowercase(),
+                    entry.offset as i64,
+                    entry.length as i64
+                ])?;
+            }
+        }
+
+        if !mdd_entries_all.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO mdd_resources (dict_id, mdd_index, key_lower, record_offset, record_length)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (mdd_idx, entries) in mdd_entries_all {
+                for entry in entries {
+                    let norm_key = normalize_mdd_key(&entry.key);
+                    stmt.execute(params![
+                        dict_id,
+                        mdd_idx as i64,
+                        norm_key,
+                        entry.offset as i64,
+                        entry.length as i64
+                    ])?;
+                }
+            }
+        }
+
+        tx.commit()?;
+
+        Ok(DictionaryInfo {
+            id: dict_id,
+            name: parsed.header.title,
+            description: parsed.header.description,
+            mdx_path: stored_mdx,
+            mdd_count: mdd_metas.len(),
+            is_relative,
+            enabled: true,
+            sort_order: next_order,
+            entry_count: parsed.entries.len() as i64,
+            file_size,
+            indexed_at: now,
+            file_exists: true,
+        })
+    }
+
+    /// Scan the portable `dicts/` directory and auto-import any `.mdx` files not yet indexed.
+    pub fn scan_local_dicts_dir(&self) -> Vec<DictionaryInfo> {
+        let mut imported = Vec::new();
+        let existing_paths: HashSet<String> = self
+            .list_dictionaries()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| d.mdx_path)
+            .collect();
+
+        if let Ok(entries) = fs::read_dir(&self.paths.local_dicts_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("mdx"))
+                        .unwrap_or(false)
+                {
+                    let abs = fs::canonicalize(&p).unwrap_or(p);
+                    let (stored, _) = self.paths.to_stored_path(&abs);
+                    if !existing_paths.contains(&stored) {
+                        if let Ok(info) = self.import_mdx(&abs) {
+                            imported.push(info);
+                        }
+                    }
+                }
+            }
+        }
+        imported
+    }
+
+    pub fn list_dictionaries(&self) -> Result<Vec<DictionaryInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, mdx_path, mdd_meta_json, is_relative,
+                    enabled, sort_order, entry_count, file_size, indexed_at
+             FROM dictionaries ORDER BY sort_order ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let mdx_path: String = row.get(3)?;
+            let mdd_json: String = row.get(4)?;
+            let is_relative: i64 = row.get(5)?;
+            let mdd_count = serde_json::from_str::<Vec<MddMeta>>(&mdd_json)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let resolved = self.paths.resolve_stored_path(&mdx_path, is_relative != 0);
+            Ok(DictionaryInfo {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                description: row.get(2)?,
+                mdx_path,
+                mdd_count,
+                is_relative: is_relative != 0,
+                enabled: row.get::<_, i64>(6)? != 0,
+                sort_order: row.get(7)?,
+                entry_count: row.get(8)?,
+                file_size: row.get(9)?,
+                indexed_at: row.get(10)?,
+                file_exists: resolved.is_file(),
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn set_dictionary_enabled(&self, dict_id: i64, enabled: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE dictionaries SET enabled = ?1 WHERE id = ?2",
+            params![if enabled { 1 } else { 0 }, dict_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_dictionary(&self, dict_id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM dictionaries WHERE id = ?1", params![dict_id])?;
+        Ok(())
+    }
+
+    pub fn reorder_dictionaries(&self, ordered_ids: &[i64]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (idx, id) in ordered_ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE dictionaries SET sort_order = ?1 WHERE id = ?2",
+                params![idx as i64, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Fast prefix suggestion search across enabled dictionaries.
+    pub fn suggest_words(&self, query: &str, limit: usize) -> Result<Vec<SuggestionItem>> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let upper_bound = format!("{}\u{10FFFF}", q);
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT MIN(e.word) AS display_word, COUNT(DISTINCT e.dict_id) AS cnt
+             FROM entries e
+             INNER JOIN dictionaries d ON d.id = e.dict_id AND d.enabled = 1
+             WHERE e.word_lower >= ?1 AND e.word_lower < ?2
+             GROUP BY e.word_lower
+             ORDER BY (e.word_lower = ?1) DESC, LENGTH(e.word_lower) ASC, e.word_lower ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![q, upper_bound, limit as i64], |row| {
+            Ok(SuggestionItem {
+                word: row.get(0)?,
+                dict_count: row.get(1)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Look up a word across all enabled dictionaries, resolving `@@@LINK=` redirects cleanly.
+    pub fn lookup_word(&self, word: &str) -> Result<Vec<DefinitionResult>> {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lower = trimmed.to_lowercase();
+
+        // Query enabled dictionary metadata + exact hits
+        let dict_rows: Vec<(i64, String, String, bool, String, String)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT id, name, mdx_path, is_relative, encoding, record_blocks_json
+                 FROM dictionaries WHERE enabled = 1 ORDER BY sort_order ASC, id ASC",
+            )?;
+            let iter = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?;
+            iter.filter_map(|r| r.ok()).collect()
+        };
+
+        let mut results = Vec::new();
+        for (dict_id, dict_name, stored_path, is_rel, encoding, blocks_json) in dict_rows {
+            let abs_path = self.paths.resolve_stored_path(&stored_path, is_rel);
+            if !abs_path.is_file() {
+                continue;
+            }
+            let record_blocks: Vec<RecordBlockMeta> =
+                serde_json::from_str(&blocks_json).unwrap_or_default();
+
+            let mut current_query = lower.clone();
+            let mut redirected_from: Option<String> = None;
+
+            for hop in 0..4 {
+                let hit: Option<(String, u64, u64)> = {
+                    let conn = self.conn.lock().unwrap();
+                    conn.query_row(
+                        "SELECT word, record_offset, record_length
+                         FROM entries
+                         WHERE dict_id = ?1 AND word_lower = ?2
+                         LIMIT 1",
+                        params![dict_id, current_query],
+                        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)),
+                    )
+                    .ok()
+                };
+
+                let Some((matched_word, offset, length)) = hit else {
+                    break;
+                };
+
+                let Ok(raw_html) =
+                    read_mdx_entry_html(&abs_path, &record_blocks, &encoding, offset, length)
+                else {
+                    break;
+                };
+
+                if let Some(target) = extract_mdx_link_target(&raw_html) {
+                    if hop == 0 {
+                        redirected_from = Some(matched_word);
+                    }
+                    let next_lower = target.to_lowercase();
+                    if next_lower == current_query {
+                        break;
+                    }
+                    current_query = next_lower;
+                    continue;
+                }
+
+                let rewritten = rewrite_mdx_html(&raw_html, dict_id);
+                results.push(DefinitionResult {
+                    dict_id,
+                    dict_name: dict_name.clone(),
+                    word: matched_word,
+                    redirected_from,
+                    html: rewritten,
+                });
+                break;
+            }
+        }
+
+        // Record in lookup history
+        if !trimmed.is_empty() {
+            let _ = self.record_history(trimmed);
+        }
+
+        Ok(results)
+    }
+
+    /// Read a static asset (`.css`, `.png`, `.mp3`, etc.) from a dictionary's `.mdd` archive,
+    /// or fall back to a loose file residing in the same folder as the `.mdx`.
+    pub fn read_mdd_resource(&self, dict_id: i64, resource_path: &str) -> Result<Option<(Vec<u8>, String)>> {
+        let norm_key = normalize_mdd_key(resource_path);
+
+        let (mdx_stored, mdx_rel, mdd_meta_json, mdd_hit): (String, bool, String, Option<(usize, u64, u64)>) = {
+            let conn = self.conn.lock().unwrap();
+            let (mdx_stored, mdx_rel_i, mdd_json): (String, i64, String) = conn.query_row(
+                "SELECT mdx_path, is_relative, mdd_meta_json FROM dictionaries WHERE id = ?1",
+                params![dict_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let hit = conn
+                .query_row(
+                    "SELECT mdd_index, record_offset, record_length
+                     FROM mdd_resources
+                     WHERE dict_id = ?1 AND key_lower = ?2
+                     LIMIT 1",
+                    params![dict_id, norm_key],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)? as usize,
+                            r.get::<_, i64>(1)? as u64,
+                            r.get::<_, i64>(2)? as u64,
+                        ))
+                    },
+                )
+                .ok();
+            (mdx_stored, mdx_rel_i != 0, mdd_json, hit)
+        };
+
+        let mime = guess_mime_type(resource_path).to_string();
+
+        if let Some((mdd_idx, offset, length)) = mdd_hit {
+            let mdd_metas: Vec<MddMeta> = serde_json::from_str(&mdd_meta_json).unwrap_or_default();
+            if let Some(meta) = mdd_metas.get(mdd_idx) {
+                let mdd_abs = self
+                    .paths
+                    .resolve_stored_path(&meta.stored_path, meta.is_relative);
+                if mdd_abs.is_file() {
+                    let bytes = read_record_bytes(&mdd_abs, &meta.record_blocks, offset, length)?;
+                    return Ok(Some((bytes, mime)));
+                }
+            }
+        }
+
+        // Fallback: loose asset file next to the `.mdx` (very common for external `.css`/`.js`)
+        let mdx_abs = self.paths.resolve_stored_path(&mdx_stored, mdx_rel);
+        if let Some(parent) = mdx_abs.parent() {
+            let clean_rel = resource_path.trim_start_matches('/').replace('\\', "/");
+            // Prevent path traversal outside dictionary folder
+            if !clean_rel.contains("..") {
+                let candidate = parent.join(&clean_rel);
+                if candidate.is_file() {
+                    let bytes = fs::read(&candidate)?;
+                    return Ok(Some((bytes, mime)));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    pub fn record_history(&self, word: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO history (word, count, last_looked_up) VALUES (?1, 1, ?2)
+             ON CONFLICT(word) DO UPDATE SET count = count + 1, last_looked_up = ?2",
+            params![word, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_history(&self, limit: usize) -> Result<Vec<HistoryItem>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT word, count, last_looked_up FROM history ORDER BY last_looked_up DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(HistoryItem {
+                word: r.get(0)?,
+                count: r.get(1)?,
+                last_looked_up: r.get(2)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn clear_history(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM history", [])?;
+        Ok(())
+    }
+
+    pub fn toggle_vocab(&self, word: &str, note: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM vocab WHERE word = ?1)",
+                params![word],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if exists {
+            conn.execute("DELETE FROM vocab WHERE word = ?1", params![word])?;
+            Ok(false)
+        } else {
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO vocab (word, note, created_at) VALUES (?1, ?2, ?3)",
+                params![word, note, now],
+            )?;
+            Ok(true)
+        }
+    }
+
+    pub fn list_vocab(&self) -> Result<Vec<VocabItem>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT word, note, created_at FROM vocab ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(VocabItem {
+                word: r.get(0)?,
+                note: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn get_ai_cache(&self, query_key: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT response_md FROM ai_cache WHERE query_key = ?1",
+            params![query_key],
+            |r| r.get(0),
+        )
+        .ok()
+    }
+
+    pub fn put_ai_cache(&self, query_key: &str, query_text: &str, model: &str, response_md: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO ai_cache (query_key, query_text, model, response_md, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(query_key) DO UPDATE SET response_md = ?4, model = ?3, created_at = ?5",
+            params![query_key, query_text, model, response_md, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_ai_cache(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM ai_cache", [])?;
+        Ok(())
+    }
+}
+
+pub fn normalize_mdd_key(key: &str) -> String {
+    let cleaned = key
+        .trim()
+        .replace('/', "\\")
+        .trim_start_matches('\\')
+        .to_lowercase();
+    format!("\\{}", cleaned)
+}
+
+pub fn guess_mime_type(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if lower.ends_with(".js") {
+        "application/javascript; charset=utf-8"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".ogg") {
+        "audio/ogg"
+    } else if lower.ends_with(".woff2") {
+        "font/woff2"
+    } else if lower.ends_with(".woff") {
+        "font/woff"
+    } else if lower.ends_with(".ttf") {
+        "font/ttf"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mdx::parser::build_synthetic_mdict_v2;
+
+    #[test]
+    fn test_db_import_lookup_redirect_and_mdd() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lexbuddy_db_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data"))?;
+        fs::create_dir_all(dir.join("dicts"))?;
+
+        let paths = AppPaths {
+            exe_path: dir.join("LexBuddy.exe"),
+            exe_dir: dir.clone(),
+            data_dir: dir.join("data"),
+            webview_dir: dir.join("data/webview2"),
+            local_dicts_dir: dir.join("dicts"),
+            db_path: dir.join("data/lexbuddy.db"),
+            config_path: dir.join("data/config.json"),
+            is_portable: true,
+        };
+
+        let mdx_path = dir.join("dicts/test.mdx");
+        let mdd_path = dir.join("dicts/test.mdd");
+
+        let mdx_bytes = build_synthetic_mdict_v2(
+            "Test Dict",
+            false,
+            &[
+                ("pragmatic", b"<link rel='stylesheet' href='style.css'/><b>Pragmatic</b>: practical.\0"),
+                ("practical", b"@@@LINK=pragmatic\0"),
+            ],
+        )?;
+        let mdd_bytes = build_synthetic_mdict_v2(
+            "Test MDD",
+            true,
+            &[(r"\style.css", b"b { color: blue; }")],
+        )?;
+        fs::write(&mdx_path, mdx_bytes)?;
+        fs::write(&mdd_path, mdd_bytes)?;
+
+        let db = Database::open(paths)?;
+        let info = db.import_mdx(&mdx_path)?;
+        assert_eq!(info.name, "Test Dict");
+        assert_eq!(info.entry_count, 2);
+        assert_eq!(info.mdd_count, 1);
+
+        let suggestions = db.suggest_words("pra", 10)?;
+        assert_eq!(suggestions.len(), 2);
+
+        let defs = db.lookup_word("practical")?;
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].word, "pragmatic");
+        assert_eq!(defs[0].redirected_from.as_deref(), Some("practical"));
+        assert!(defs[0].html.contains(&crate::mdx::parser::mdd_protocol_base(info.id)));
+
+        let res = db.read_mdd_resource(info.id, "style.css")?.unwrap();
+        assert_eq!(res.0, b"b { color: blue; }");
+        assert!(res.1.starts_with("text/css"));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}

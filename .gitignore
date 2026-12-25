@@ -1,0 +1,27 @@
+# Dependencies & Build outputs
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+**/*.rs.bk
+
+# Portable app runtime data
+data/
+dicts/
+*.db
+*.db-shm
+*.db-wal
+*.mdx
+*.mdd
+
+# Editor & OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+*.log
