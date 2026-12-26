@@ -108,6 +108,7 @@ impl Database {
                 record_length INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_entries_word_lower ON entries(word_lower, dict_id);
+            CREATE INDEX IF NOT EXISTS idx_entries_dict_id ON entries(dict_id);
 
             CREATE TABLE IF NOT EXISTS mdd_resources (
                 dict_id INTEGER NOT NULL REFERENCES dictionaries(id) ON DELETE CASCADE,
@@ -160,29 +161,46 @@ impl Database {
         })
     }
 
-    /// Discover companion `.mdd` files (e.g., `foo.mdd`, `foo.1.mdd`, `foo.2.mdd`) next to an `.mdx`.
+    /// Discover companion `.mdd` files (e.g., `foo.mdd`, `foo.1.mdd`, `foo.2.mdd`, ...) next to an `.mdx`.
+    /// Case-insensitive on filename/extension and unbounded in part count.
     fn find_companion_mdds(mdx_path: &Path) -> Vec<PathBuf> {
-        let mut found = Vec::new();
         let Some(parent) = mdx_path.parent() else {
-            return found;
+            return Vec::new();
         };
         let Some(stem) = mdx_path.file_stem().and_then(|s| s.to_str()) else {
-            return found;
+            return Vec::new();
         };
+        let stem_lower = stem.to_lowercase();
+        let primary_name = format!("{}.mdd", stem_lower);
+        let numbered_prefix = format!("{}.", stem_lower);
 
-        let primary = parent.join(format!("{}.mdd", stem));
-        if primary.is_file() {
-            found.push(primary);
-        }
-        for idx in 1..=16 {
-            let numbered = parent.join(format!("{}.{}.mdd", stem, idx));
-            if numbered.is_file() {
-                found.push(numbered);
-            } else {
-                break;
+        let mut matched: Vec<(usize, PathBuf)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let fname_lower = fname.to_lowercase();
+                if fname_lower == primary_name {
+                    matched.push((0, p));
+                } else if let Some(rest) = fname_lower
+                    .strip_prefix(&numbered_prefix)
+                    .and_then(|s| s.strip_suffix(".mdd"))
+                {
+                    if let Ok(part_num) = rest.parse::<usize>() {
+                        if part_num >= 1 {
+                            matched.push((part_num, p));
+                        }
+                    }
+                }
             }
         }
-        found
+        matched.sort_by_key(|(num, _)| *num);
+        matched.into_iter().map(|(_, p)| p).collect()
     }
 
     /// Import an `.mdx` dictionary (and any companion `.mdd` files) into the SQLite index.
@@ -199,19 +217,20 @@ impl Database {
         let parsed = parse_mdict_index(&abs_mdx, false)?;
         let record_blocks_json = serde_json::to_string(&parsed.record_blocks)?;
 
-        // Parse companion MDD files
+        // Parse companion MDD files (use actual `mdd_metas` index so skipped/broken MDDs never cause index drift)
         let companion_mdds = Self::find_companion_mdds(&abs_mdx);
         let mut mdd_metas: Vec<MddMeta> = Vec::new();
         let mut mdd_entries_all: Vec<(usize, Vec<crate::mdx::parser::IndexedKeyEntry>)> = Vec::new();
-        for (idx, mdd_path) in companion_mdds.iter().enumerate() {
+        for mdd_path in &companion_mdds {
             if let Ok(mdd_parsed) = parse_mdict_index(mdd_path, true) {
                 let (mdd_stored, mdd_rel) = self.paths.to_stored_path(mdd_path);
+                let meta_idx = mdd_metas.len();
                 mdd_metas.push(MddMeta {
                     stored_path: mdd_stored,
                     is_relative: mdd_rel,
                     record_blocks: mdd_parsed.record_blocks,
                 });
-                mdd_entries_all.push((idx, mdd_parsed.entries));
+                mdd_entries_all.push((meta_idx, mdd_parsed.entries));
             }
         }
         let mdd_meta_json = serde_json::to_string(&mdd_metas)?;
@@ -240,6 +259,12 @@ impl Database {
             )
             .unwrap_or(0);
 
+        let actual_entry_count = parsed
+            .entries
+            .iter()
+            .filter(|e| !e.key.trim().is_empty())
+            .count() as i64;
+
         let now = Utc::now().to_rfc3339();
         tx.execute(
             "INSERT INTO dictionaries (
@@ -256,7 +281,7 @@ impl Database {
                 record_blocks_json,
                 mdd_meta_json,
                 next_order,
-                parsed.entries.len() as i64,
+                actual_entry_count,
                 file_size,
                 now
             ],
@@ -313,7 +338,7 @@ impl Database {
             is_relative,
             enabled: true,
             sort_order: next_order,
-            entry_count: parsed.entries.len() as i64,
+            entry_count: actual_entry_count,
             file_size,
             indexed_at: now,
             file_exists: true,
@@ -416,29 +441,45 @@ impl Database {
     }
 
     /// Fast prefix suggestion search across enabled dictionaries (WAL concurrent read).
+    /// Scans in index order (`idx_entries_word_lower`) with a bounded SQL LIMIT to avoid
+    /// full-range temp B-tree sorts on 1-2 character prefixes, then refines ranking in memory.
     pub fn suggest_words(&self, query: &str, limit: usize) -> Result<Vec<SuggestionItem>> {
         let q = query.trim().to_lowercase();
-        if q.is_empty() {
+        if q.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let upper_bound = format!("{}\u{10FFFF}", q);
+        let fetch_limit = (limit.saturating_mul(4)).max(limit).min(200) as i64;
         let conn = self.read_conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT MIN(e.word) AS display_word, COUNT(DISTINCT e.dict_id) AS cnt
+            "SELECT e.word_lower, MIN(e.word) AS display_word, COUNT(DISTINCT e.dict_id) AS cnt
              FROM entries e
              INNER JOIN dictionaries d ON d.id = e.dict_id AND d.enabled = 1
              WHERE e.word_lower >= ?1 AND e.word_lower < ?2
              GROUP BY e.word_lower
-             ORDER BY (e.word_lower = ?1) DESC, LENGTH(e.word_lower) ASC, e.word_lower ASC
+             ORDER BY e.word_lower ASC
              LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![q, upper_bound, limit as i64], |row| {
-            Ok(SuggestionItem {
-                word: row.get(0)?,
-                dict_count: row.get(1)?,
-            })
+        let rows = stmt.query_map(params![q, upper_bound, fetch_limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                SuggestionItem {
+                    word: row.get(1)?,
+                    dict_count: row.get(2)?,
+                },
+            ))
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let mut candidates: Vec<(String, SuggestionItem)> = rows.filter_map(|r| r.ok()).collect();
+        candidates.sort_by(|(a_low, _), (b_low, _)| {
+            let a_exact = a_low != &q;
+            let b_exact = b_low != &q;
+            a_exact
+                .cmp(&b_exact)
+                .then_with(|| a_low.chars().count().cmp(&b_low.chars().count()))
+                .then_with(|| a_low.cmp(b_low))
+        });
+        candidates.truncate(limit);
+        Ok(candidates.into_iter().map(|(_, item)| item).collect())
     }
 
     /// Look up a word across all enabled dictionaries, resolving ALL duplicate keys and
@@ -549,9 +590,9 @@ impl Database {
             }
         }
 
-        // Record in lookup history (best-effort; do not fail lookup if write DB is busy importing)
+        // Record in lookup history (strictly non-blocking so imports holding write_conn never stall lookups)
         if !trimmed.is_empty() {
-            let _ = self.record_history(trimmed);
+            self.record_history_nonblocking(trimmed);
         }
 
         Ok(results)
@@ -603,12 +644,12 @@ impl Database {
             }
         }
 
-        // Fallback: loose asset file next to the `.mdx` (very common for external `.css`/`.js`)
+        // Fallback: loose static asset file next to the `.mdx` (restricted to safe asset extensions)
         let mdx_abs = self.paths.resolve_stored_path(&mdx_stored, mdx_rel);
         if let Some(parent) = mdx_abs.parent() {
             if let Some(safe_rel) = safe_relative_subpath(resource_path) {
                 let candidate = parent.join(safe_rel);
-                if candidate.is_file() {
+                if candidate.is_file() && is_allowed_loose_asset(&candidate) {
                     if let (Ok(canon_parent), Ok(canon_cand)) =
                         (fs::canonicalize(parent), fs::canonicalize(&candidate))
                     {
@@ -633,6 +674,17 @@ impl Database {
             params![word, now],
         )?;
         Ok(())
+    }
+
+    pub fn record_history_nonblocking(&self, word: &str) {
+        if let Ok(conn) = self.write_conn.try_lock() {
+            let now = Utc::now().to_rfc3339();
+            let _ = conn.execute(
+                "INSERT INTO history (word, count, last_looked_up) VALUES (?1, 1, ?2)
+                 ON CONFLICT(word) DO UPDATE SET count = count + 1, last_looked_up = ?2",
+                params![word, now],
+            );
+        }
     }
 
     pub fn get_history(&self, limit: usize) -> Result<Vec<HistoryItem>> {
@@ -720,6 +772,39 @@ impl Database {
         conn.execute("DELETE FROM ai_cache", [])?;
         Ok(())
     }
+}
+
+/// Only allow safe dictionary static asset extensions for loose files next to `.mdx`.
+/// Prevents untrusted MDX entries from reading arbitrary user files (e.g. `.txt`/`.db`/`.json`)
+/// when an `.mdx` was imported from a shared folder such as Downloads or Desktop.
+pub fn is_allowed_loose_asset(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "css"
+            | "js"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "svg"
+            | "webp"
+            | "ico"
+            | "bmp"
+            | "mp3"
+            | "wav"
+            | "ogg"
+            | "m4a"
+            | "aac"
+            | "spx"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "eot"
+    )
 }
 
 /// Strictly validate a relative asset path so Windows drive prefixes (`C:/...`),
@@ -873,6 +958,65 @@ mod tests {
         assert_eq!(safe_relative_subpath("assets/../../secret.txt"), None);
         assert_eq!(safe_relative_subpath("a\0b.png"), None);
         assert_eq!(safe_relative_subpath(""), None);
+
+        assert!(is_allowed_loose_asset(Path::new("style.css")));
+        assert!(is_allowed_loose_asset(Path::new("AUDIO/US.MP3")));
+        assert!(!is_allowed_loose_asset(Path::new("passwords.txt")));
+        assert!(!is_allowed_loose_asset(Path::new("config.json")));
+        assert!(!is_allowed_loose_asset(Path::new("lexbuddy.db")));
+        assert!(!is_allowed_loose_asset(Path::new("no_ext")));
+    }
+
+    #[test]
+    fn test_broken_first_mdd_does_not_shift_second_mdd_index() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lexbuddy_mdd_idx_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data"))?;
+        fs::create_dir_all(dir.join("dicts"))?;
+
+        let paths = AppPaths {
+            exe_path: dir.join("LexBuddy.exe"),
+            exe_dir: dir.clone(),
+            data_dir: dir.join("data"),
+            webview_dir: dir.join("data/webview2"),
+            local_dicts_dir: dir.join("dicts"),
+            db_path: dir.join("data/lexbuddy.db"),
+            config_path: dir.join("data/config.json"),
+            is_portable: true,
+        };
+
+        let mdx_path = dir.join("dicts/broken_mdd.mdx");
+        let mdd0_path = dir.join("dicts/broken_mdd.mdd");
+        let mdd1_path = dir.join("dicts/broken_mdd.1.mdd");
+
+        let mdx_bytes = build_synthetic_mdict_v2("Test", false, &[("hi", b"<b>hi</b>\0")])?;
+        let mdd1_bytes = build_synthetic_mdict_v2("Part1", true, &[(r"\ok.css", b"b{color:red}")])?;
+        fs::write(&mdx_path, mdx_bytes)?;
+        fs::write(&mdd0_path, b"not a valid mdd")?;
+        fs::write(&mdd1_path, mdd1_bytes)?;
+
+        let db = Database::open(paths)?;
+        let info = db.import_mdx(&mdx_path)?;
+        assert_eq!(info.mdd_count, 1);
+
+        let res = db.read_mdd_resource(info.id, "ok.css")?.unwrap();
+        assert_eq!(res.0, b"b{color:red}");
+
+        // Loose non-asset file next to .mdx must NOT be served, while loose .css IS served
+        fs::write(dir.join("dicts/secret.txt"), b"top-secret")?;
+        fs::write(dir.join("dicts/extra.css"), b"h1{color:green}")?;
+        assert!(db.read_mdd_resource(info.id, "secret.txt")?.is_none());
+        let loose_css = db.read_mdd_resource(info.id, "extra.css")?.unwrap();
+        assert_eq!(loose_css.0, b"h1{color:green}");
+
+        // lookup_word must NOT block even while write_conn is held by another operation
+        let _write_guard = db.write_conn.lock().unwrap();
+        let defs = db.lookup_word("hi")?;
+        assert_eq!(defs.len(), 1);
+        drop(_write_guard);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]

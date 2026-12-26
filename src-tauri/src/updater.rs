@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use tauri::{AppHandle, Emitter};
 
 use crate::config::{NetworkConfig, UpdaterConfig};
-use crate::net::build_http_client;
+use crate::net::{build_http_client, build_streaming_http_client};
 use crate::paths::AppPaths;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -51,6 +51,24 @@ struct GithubAsset {
     browser_download_url: String,
 }
 
+pub fn is_valid_github_repo(repo: &str) -> bool {
+    let trimmed = repo.trim();
+    let Some((owner, name)) = trimmed.split_once('/') else {
+        return false;
+    };
+    if name.contains('/') {
+        return false;
+    }
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    };
+    valid_seg(owner) && valid_seg(name)
+}
+
 fn apply_proxy(url: &str, proxy_prefix: &str) -> String {
     let prefix = proxy_prefix.trim();
     if prefix.is_empty() {
@@ -70,6 +88,9 @@ pub async fn check_for_updates(
     let repo = cfg.repo.trim();
     if repo.is_empty() {
         bail!("未配置更新仓库地址");
+    }
+    if !is_valid_github_repo(repo) {
+        bail!("GitHub 仓库格式无效，应为 owner/repo（例如 wwyywzh/LexBuddy）");
     }
 
     let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
@@ -117,11 +138,17 @@ pub async fn check_for_updates(
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"));
 
+    let safe_release_url = if release.html_url.starts_with("https://github.com/") {
+        release.html_url
+    } else {
+        format!("https://github.com/{}/releases", repo)
+    };
+
     Ok(UpdateCheckResult {
         current_version: CURRENT_VERSION.to_string(),
         latest_version: latest_clean,
         has_update,
-        release_url: release.html_url,
+        release_url: safe_release_url,
         release_notes: release.body.unwrap_or_default(),
         published_at: release.published_at.unwrap_or_default(),
         portable_download_url: portable_asset.map(|a| a.browser_download_url.clone()),
@@ -185,21 +212,21 @@ pub async fn download_and_install_portable_update(
         bail!("更新资源地址不在预期的官方 GitHub Release 路径下，已中止升级");
     }
 
-    let client = build_http_client(
+    let meta_client = build_http_client(
         net,
         net.apply_to_updater,
-        std::time::Duration::from_secs(300),
+        std::time::Duration::from_secs(25),
         Some(format!("LexBuddy/{}", CURRENT_VERSION)),
     )?;
 
-    // Mandatory SHA-256 lookup
-    emit_progress("checksum", 0, None, "正在获取 SHA-256 校验清单...");
-    let proxied_cs = apply_proxy(&checksums_url, &cfg.proxy_prefix);
-    let cs_resp = client
-        .get(&proxied_cs)
+    // Mandatory SHA-256 lookup directly from GitHub (never through an untrusted third-party
+    // download mirror `proxy_prefix`, preventing a compromised mirror from forging both file and hash).
+    emit_progress("checksum", 0, None, "正在从 GitHub 官方获取 SHA-256 校验清单...");
+    let cs_resp = meta_client
+        .get(&checksums_url)
         .send()
         .await
-        .context("获取 SHA-256 校验清单失败")?;
+        .context("从 GitHub 官方获取 SHA-256 校验清单失败（请检查网络或代理设置）")?;
     if !cs_resp.status().is_success() {
         bail!("获取 SHA-256 校验清单失败 (HTTP {})", cs_resp.status().as_u16());
     }
@@ -207,7 +234,13 @@ pub async fn download_and_install_portable_update(
     let expected_sha256 = parse_sha256_for_asset(&cs_text, &target_name)
         .with_context(|| format!("校验清单中未找到 {} 的 SHA-256 哈希", target_name))?;
 
-    // Download new executable next to current executable
+    // Download new executable next to current executable (streaming client with per-chunk idle timeout)
+    let dl_client = build_streaming_http_client(
+        net,
+        net.apply_to_updater,
+        std::time::Duration::from_secs(20),
+        Some(format!("LexBuddy/{}", CURRENT_VERSION)),
+    )?;
     let mut new_path_os = paths.exe_path.as_os_str().to_os_string();
     new_path_os.push(".new");
     let new_path = PathBuf::from(new_path_os);
@@ -215,7 +248,12 @@ pub async fn download_and_install_portable_update(
     let proxied_dl = apply_proxy(&download_url, &cfg.proxy_prefix);
     emit_progress("downloading", 0, None, "正在下载新版本...");
 
-    let resp = client.get(&proxied_dl).send().await?;
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        dl_client.get(&proxied_dl).send(),
+    )
+    .await
+    .context("下载新版本连接超时")??;
     if !resp.status().is_success() {
         bail!("下载新版本失败 (HTTP {})", resp.status().as_u16());
     }
@@ -227,15 +265,33 @@ pub async fn download_and_install_portable_update(
     let mut downloaded = 0u64;
     let mut last_emit = std::time::Instant::now();
 
-    while let Some(chunk_res) = stream.next().await {
+    loop {
+        let next_chunk = match tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            stream.next(),
+        )
+        .await
+        {
+            Ok(item) => item,
+            Err(_) => {
+                drop(file);
+                let _ = fs::remove_file(&new_path);
+                bail!("下载新版本超时（超过 60 秒未收到数据）");
+            }
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
         let chunk = match chunk_res {
             Ok(c) => c,
             Err(e) => {
+                drop(file);
                 let _ = fs::remove_file(&new_path);
                 return Err(e.into());
             }
         };
         if let Err(e) = file.write_all(&chunk) {
+            drop(file);
             let _ = fs::remove_file(&new_path);
             return Err(e.into());
         }
@@ -280,8 +336,11 @@ pub async fn download_and_install_portable_update(
         return Err(e).context("替换新版本失败，已自动回滚");
     }
 
-    // Spawn updated binary
+    // Spawn updated binary with `--wait-pid <current_pid>` so it waits for this process
+    // to exit before acquiring the single-instance lock and deleting `.old`.
     std::process::Command::new(&paths.exe_path)
+        .arg("--wait-pid")
+        .arg(std::process::id().to_string())
         .spawn()
         .context("新版本启动失败")?;
 
@@ -326,5 +385,17 @@ a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2  LexBuddy-0.2.0
             parse_sha256_for_asset(txt, "LexBuddy-0.2.0-x64-setup.exe").as_deref(),
             Some("1111111111111111111111111111111111111111111111111111111111111111")
         );
+    }
+
+    #[test]
+    fn test_is_valid_github_repo() {
+        assert!(is_valid_github_repo("wwyywzh/LexBuddy"));
+        assert!(is_valid_github_repo("org-1/my_repo.v2"));
+        assert!(!is_valid_github_repo(""));
+        assert!(!is_valid_github_repo("onlyowner"));
+        assert!(!is_valid_github_repo("a/b/c"));
+        assert!(!is_valid_github_repo("../evil"));
+        assert!(!is_valid_github_repo("owner/.."));
+        assert!(!is_valid_github_repo("owner/repo?foo=bar"));
     }
 }

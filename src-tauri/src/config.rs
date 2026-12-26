@@ -50,7 +50,7 @@ impl Default for UpdaterConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkConfig {
     /// "system" | "direct" | "custom"
@@ -117,7 +117,16 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn load(path: &Path) -> Self {
         match fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(cfg) => cfg,
+                Err(_) => {
+                    // Preserve corrupted config before falling back to defaults
+                    let mut bak_os = path.as_os_str().to_os_string();
+                    bak_os.push(".bak");
+                    let _ = fs::copy(path, std::path::PathBuf::from(bak_os));
+                    Self::default()
+                }
+            },
             Err(_) => {
                 let cfg = Self::default();
                 let _ = cfg.save(path);
@@ -127,16 +136,25 @@ impl AppConfig {
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let content = serde_json::to_string_pretty(self)?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
+        tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
         let tmp_path = std::path::PathBuf::from(tmp_os);
         {
             use std::io::Write;
             let mut file = fs::File::create(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            }
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
         }
@@ -145,5 +163,28 @@ impl AppConfig {
             return Err(e.into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_corrupted_config_is_backed_up_before_default_fallback() {
+        let dir = std::env::temp_dir().join(format!("lexbuddy_cfg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        fs::write(&cfg_path, "{ broken json ").unwrap();
+
+        let loaded = AppConfig::load(&cfg_path);
+        assert_eq!(loaded.hotkey, "Alt+Space");
+
+        let bak_path = dir.join("config.json.bak");
+        assert!(bak_path.is_file());
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), "{ broken json ");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

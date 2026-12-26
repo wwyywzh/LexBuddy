@@ -3,18 +3,12 @@ use std::time::{Duration, Instant};
 
 use crate::config::NetworkConfig;
 
-/// Build a `reqwest::Client` honoring the user's proxy configuration:
-/// - `system`: use OS/environment proxy settings (default)
-/// - `direct`: bypass all proxies
-/// - `custom`: route all requests through the configured HTTP / HTTPS / SOCKS5 proxy URL
-pub fn build_http_client(
+fn apply_proxy_config(
+    mut builder: reqwest::ClientBuilder,
     net: &NetworkConfig,
     enable_proxy_for_caller: bool,
-    timeout: Duration,
     user_agent: Option<String>,
-) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().timeout(timeout);
-
+) -> Result<reqwest::ClientBuilder> {
     if let Some(ua) = user_agent {
         builder = builder.user_agent(ua);
     }
@@ -33,7 +27,36 @@ pub fn build_http_client(
     }
     // mode == "system" (or default): reqwest automatically uses system/env proxy.
 
+    Ok(builder)
+}
+
+/// Build a `reqwest::Client` with a total request timeout (for metadata / health-check calls).
+/// Honors the user's proxy configuration (`system` | `direct` | `custom`).
+pub fn build_http_client(
+    net: &NetworkConfig,
+    enable_proxy_for_caller: bool,
+    timeout: Duration,
+    user_agent: Option<String>,
+) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .connect_timeout(timeout.min(Duration::from_secs(15)))
+        .timeout(timeout);
+    let builder = apply_proxy_config(builder, net, enable_proxy_for_caller, user_agent)?;
     builder.build().context("创建 HTTP 客户端失败")
+}
+
+/// Build a `reqwest::Client` for long-lived streaming responses (SSE / binary downloads):
+/// applies a connect timeout without a short total timeout so large downloads or slow
+/// streaming LLM responses are not aborted mid-stream.
+pub fn build_streaming_http_client(
+    net: &NetworkConfig,
+    enable_proxy_for_caller: bool,
+    connect_timeout: Duration,
+    user_agent: Option<String>,
+) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder().connect_timeout(connect_timeout);
+    let builder = apply_proxy_config(builder, net, enable_proxy_for_caller, user_agent)?;
+    builder.build().context("创建流式 HTTP 客户端失败")
 }
 
 /// Test network connectivity through the supplied `NetworkConfig`.
@@ -100,5 +123,7 @@ mod tests {
             ..Default::default()
         };
         assert!(build_http_client(&custom_empty, true, Duration::from_secs(5), None).is_err());
+        assert!(build_streaming_http_client(&sys, true, Duration::from_secs(10), None).is_ok());
+        assert!(build_streaming_http_client(&custom_empty, true, Duration::from_secs(10), None).is_err());
     }
 }

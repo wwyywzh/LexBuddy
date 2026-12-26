@@ -65,7 +65,7 @@ export default function App() {
   const [query, setQuery] = useState("");
   const [activeQuery, setActiveQuery] = useState("");
   const [suggestions, setSuggestions] = useState<SuggestionItem[]>([]);
-  const [selectedSuggestIdx, setSelectedSuggestIdx] = useState(0);
+  const [selectedSuggestIdx, setSelectedSuggestIdx] = useState(-1);
   const [definitions, setDefinitions] = useState<DefinitionResult[]>([]);
   const [lookingUp, setLookingUp] = useState(false);
   const [collapsedDicts, setCollapsedDicts] = useState<Record<number, boolean>>({});
@@ -263,7 +263,7 @@ export default function App() {
     const seq = ++suggestSeqRef.current;
     if (!q || looksLikeSentence(q)) {
       setSuggestions([]);
-      setSelectedSuggestIdx(0);
+      setSelectedSuggestIdx(-1);
       return;
     }
     const timer = setTimeout(() => {
@@ -272,7 +272,7 @@ export default function App() {
         .then((list) => {
           if (seq !== suggestSeqRef.current) return;
           setSuggestions(list);
-          setSelectedSuggestIdx(0);
+          setSelectedSuggestIdx(-1);
         })
         .catch(() => {});
     }, 80);
@@ -344,6 +344,7 @@ export default function App() {
   const switchMode = async (next: WindowMode) => {
     setMode(next);
     if (next === "mini") setNav("lookup");
+    setConfig((prev) => (prev ? { ...prev, default_window_mode: next } : prev));
     await api.setWindowMode(next);
   };
 
@@ -371,15 +372,17 @@ export default function App() {
   };
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    // Never hijack Enter or Arrow keys during IME composition (e.g. Pinyin input)
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === "ArrowDown" && suggestions.length > 0) {
       e.preventDefault();
       setSelectedSuggestIdx((i) => Math.min(suggestions.length - 1, i + 1));
     } else if (e.key === "ArrowUp" && suggestions.length > 0) {
       e.preventDefault();
-      setSelectedSuggestIdx((i) => Math.max(0, i - 1));
+      setSelectedSuggestIdx((i) => Math.max(-1, i - 1));
     } else if (e.key === "Enter") {
       e.preventDefault();
-      if (suggestions.length > 0 && suggestions[selectedSuggestIdx] && query.trim().toLowerCase() !== activeQuery.toLowerCase()) {
+      if (selectedSuggestIdx >= 0 && suggestions[selectedSuggestIdx]) {
         performLookup(suggestions[selectedSuggestIdx].word);
       } else {
         performLookup(query);
@@ -621,6 +624,7 @@ export default function App() {
                     <input
                       ref={searchInputRef}
                       type="text"
+                      autoFocus
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
                       onKeyDown={handleSearchKeyDown}
@@ -662,7 +666,10 @@ export default function App() {
                   {sidebarTab === "suggest" ? (
                     suggestions.length > 0 ? (
                       suggestions.map((s, idx) => {
-                        const isSel = s.word.toLowerCase() === activeQuery.toLowerCase() || idx === selectedSuggestIdx;
+                        const isSel =
+                          idx === selectedSuggestIdx ||
+                          (selectedSuggestIdx === -1 &&
+                            s.word.toLowerCase() === activeQuery.toLowerCase());
                         return (
                           <button
                             key={s.word}

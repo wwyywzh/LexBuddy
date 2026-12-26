@@ -10,6 +10,7 @@ import type {
   RuntimeInfo,
   SuggestionItem,
   UpdateCheckResult,
+  UpdaterConfig,
   VocabItem,
 } from "../types";
 
@@ -56,6 +57,7 @@ export const api = {
     invoke<string>("test_network_proxy", { networkConfig }),
   clearAiCache: () => invoke<void>("clear_ai_cache"),
 
-  checkUpdate: () => invoke<UpdateCheckResult>("check_update"),
+  checkUpdate: (updaterConfig?: UpdaterConfig, networkConfig?: NetworkConfig) =>
+    invoke<UpdateCheckResult>("check_update", { updaterConfig, networkConfig }),
   installPortableUpdate: () => invoke<void>("install_portable_update"),
 };

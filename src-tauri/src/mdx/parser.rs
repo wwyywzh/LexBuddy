@@ -5,19 +5,85 @@ use percent_encoding::percent_decode_str;
 use regex::Regex;
 use ripemd::{Digest, Ripemd128};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
-use std::sync::LazyLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::mdx::lzo::decompress_lzo1x;
 
+const MAX_DECOMP_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BLOCK_CACHE_ENTRIES: usize = 8;
+const MAX_BLOCK_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
 static RE_SOUND: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)href\s*=\s*["']sound://([^"']+)["']"#).unwrap());
+static RE_SOUND_SRC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\bsrc\s*=\s*["']sound://([^"']+)["']"#).unwrap());
 static RE_ENTRY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)href\s*=\s*["']entry://([^"'#]+)(?:#[^"']*)?["']"#).unwrap());
 static RE_ASSET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\b(src|href)\s*=\s*["']([^"']+)["']"#).unwrap());
+static RE_CSS_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)url\(\s*(['"]?)([^)'"]+)['"]?\s*\)"#).unwrap());
+
+struct BlockCache {
+    entries: VecDeque<((PathBuf, u64), Arc<Vec<u8>>)>,
+    total_bytes: usize,
+}
+
+impl BlockCache {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn get(&mut self, key: &(PathBuf, u64)) -> Option<Arc<Vec<u8>>> {
+        let idx = self.entries.iter().position(|(k, _)| k == key)?;
+        let item = self.entries.remove(idx)?;
+        let data = Arc::clone(&item.1);
+        self.entries.push_back(item);
+        Some(data)
+    }
+
+    fn insert(&mut self, key: (PathBuf, u64), data: Arc<Vec<u8>>) {
+        let size = data.len();
+        if size > MAX_BLOCK_CACHE_BYTES {
+            return;
+        }
+        if let Some(idx) = self.entries.iter().position(|(k, _)| *k == key) {
+            if let Some((_, old)) = self.entries.remove(idx) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+        self.entries.push_back((key, data));
+        self.total_bytes += size;
+        while self.entries.len() > MAX_BLOCK_CACHE_ENTRIES || self.total_bytes > MAX_BLOCK_CACHE_BYTES {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
+static BLOCK_CACHE: LazyLock<Mutex<BlockCache>> = LazyLock::new(|| Mutex::new(BlockCache::new()));
+
+/// Release cached decompressed MDX/MDD record blocks (e.g., when entering tray deep sleep).
+pub fn clear_block_cache() {
+    if let Ok(mut cache) = BLOCK_CACHE.lock() {
+        cache.clear();
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordBlockMeta {
@@ -106,11 +172,17 @@ fn decompress_block(block: &[u8], expected_decomp_size: usize) -> Result<Vec<u8>
         0 => Ok(payload.to_vec()),
         1 => decompress_lzo1x(payload, expected_decomp_size),
         2 => {
-            let mut decoder = ZlibDecoder::new(payload);
-            let mut out = Vec::with_capacity(expected_decomp_size.min(32 * 1024 * 1024));
+            let mut decoder = ZlibDecoder::new(payload).take((MAX_DECOMP_BYTES as u64) + 1);
+            let mut out = Vec::with_capacity(expected_decomp_size.min(16 * 1024 * 1024));
             decoder
                 .read_to_end(&mut out)
                 .context("Failed to zlib-decompress MDict block")?;
+            if out.len() > MAX_DECOMP_BYTES {
+                bail!(
+                    "MDict zlib decompressed block exceeds safety limit ({} bytes)",
+                    MAX_DECOMP_BYTES
+                );
+            }
             Ok(out)
         }
         other => bail!("Unsupported MDict compression type: {}", other),
@@ -163,9 +235,10 @@ fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
                 while j < xml_bytes.len() && xml_bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if j < xml_bytes.len() && xml_bytes[j] == b'"' {
+                if j < xml_bytes.len() && (xml_bytes[j] == b'"' || xml_bytes[j] == b'\'') {
+                    let quote = xml_bytes[j] as char;
                     let start = j + 1;
-                    if let Some(rel_end) = xml[start..].find('"') {
+                    if let Some(rel_end) = xml[start..].find(quote) {
                         let raw = &xml[start..start + rel_end];
                         return Some(
                             raw.replace("&quot;", "\"")
@@ -187,10 +260,11 @@ fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
 /// This only decompresses the keyword index (fast) and never decompresses the record bodies.
 pub fn parse_mdict_index(path: &Path, is_mdd: bool) -> Result<ParsedMdictIndex> {
     let mut file = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
+    let file_len = file.metadata()?.len();
 
     // 1. Header XML
     let header_len = read_u32_be(&mut file)? as usize;
-    if header_len == 0 || header_len > 16 * 1024 * 1024 {
+    if header_len == 0 || header_len > 16 * 1024 * 1024 || (header_len as u64) > file_len {
         bail!("Invalid MDict header length: {}", header_len);
     }
     let mut header_bytes = vec![0u8; header_len];
@@ -203,6 +277,9 @@ pub fn parse_mdict_index(path: &Path, is_mdd: bool) -> Result<ParsedMdictIndex> 
     let version: f32 = extract_xml_attr(header_xml, "GeneratedByEngineVersion")
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(2.0);
+    if version >= 3.0 {
+        bail!("MDict v3.0 format (version {}) is not supported yet.", version);
+    }
     let encrypt: u32 = extract_xml_attr(header_xml, "Encrypted")
         .and_then(|v| {
             let trimmed = v.trim();
@@ -267,6 +344,16 @@ pub fn parse_mdict_index(path: &Path, is_mdd: bool) -> Result<ParsedMdictIndex> 
         let _key_header_checksum = read_u32_be(&mut file)?;
     }
 
+    if num_key_blocks > 10_000_000 {
+        bail!("Invalid MDict num_key_blocks: {}", num_key_blocks);
+    }
+    if (key_block_info_size as u64) > file_len || key_block_info_size > MAX_DECOMP_BYTES {
+        bail!("Invalid MDict key_block_info_size: {}", key_block_info_size);
+    }
+    if (key_block_size as u64) > file_len || key_block_size > 512 * 1024 * 1024 {
+        bail!("Invalid MDict key_block_size: {}", key_block_size);
+    }
+
     // 3. Key block info table
     let mut key_block_info_raw = vec![0u8; key_block_info_size];
     file.read_exact(&mut key_block_info_raw)?;
@@ -287,7 +374,8 @@ pub fn parse_mdict_index(path: &Path, is_mdd: bool) -> Result<ParsedMdictIndex> 
         key_block_info_raw
     };
 
-    let mut key_block_sizes: Vec<(u64, u64)> = Vec::with_capacity(num_key_blocks as usize);
+    let mut key_block_sizes: Vec<(u64, u64)> =
+        Vec::with_capacity((num_key_blocks as usize).min(65_536));
     let mut pos = 0usize;
     let text_term_units: usize = if version >= 2.0 { 1 } else { 0 };
     let unit_bytes: usize = if is_utf16 { 2 } else { 1 };
@@ -309,7 +397,14 @@ pub fn parse_mdict_index(path: &Path, is_mdd: bool) -> Result<ParsedMdictIndex> 
             pos += 1;
             v
         };
-        pos += (first_len + text_term_units) * unit_bytes;
+        let skip_first = first_len
+            .checked_add(text_term_units)
+            .and_then(|n| n.checked_mul(unit_bytes))
+            .ok_or_else(|| anyhow::anyhow!("Key block info first_len overflow"))?;
+        pos = pos
+            .checked_add(skip_first)
+            .filter(|&p| p <= key_block_info_bytes.len())
+            .ok_or_else(|| anyhow::anyhow!("Truncated key block info (first word)"))?;
 
         let last_len = if version >= 2.0 {
             if pos + 2 > key_block_info_bytes.len() {
@@ -326,7 +421,14 @@ pub fn parse_mdict_index(path: &Path, is_mdd: bool) -> Result<ParsedMdictIndex> 
             pos += 1;
             v
         };
-        pos += (last_len + text_term_units) * unit_bytes;
+        let skip_last = last_len
+            .checked_add(text_term_units)
+            .and_then(|n| n.checked_mul(unit_bytes))
+            .ok_or_else(|| anyhow::anyhow!("Key block info last_len overflow"))?;
+        pos = pos
+            .checked_add(skip_last)
+            .filter(|&p| p <= key_block_info_bytes.len())
+            .ok_or_else(|| anyhow::anyhow!("Truncated key block info (last word)"))?;
 
         let comp_size = read_num_from_slice(&key_block_info_bytes, &mut pos, num_width)?;
         let decomp_size = read_num_from_slice(&key_block_info_bytes, &mut pos, num_width)?;
@@ -375,7 +477,11 @@ pub fn parse_mdict_index(path: &Path, is_mdd: bool) -> Result<ParsedMdictIndex> 
     let _record_block_info_size = read_num_be(&mut file, num_width)?;
     let _record_block_total_size = read_num_be(&mut file, num_width)?;
 
-    let mut block_pairs = Vec::with_capacity(num_record_blocks as usize);
+    if num_record_blocks > 10_000_000 {
+        bail!("Invalid MDict num_record_blocks: {}", num_record_blocks);
+    }
+
+    let mut block_pairs = Vec::with_capacity((num_record_blocks as usize).min(65_536));
     for _ in 0..num_record_blocks {
         let comp_size = read_num_be(&mut file, num_width)?;
         let decomp_size = read_num_be(&mut file, num_width)?;
@@ -392,23 +498,33 @@ pub fn parse_mdict_index(path: &Path, is_mdd: bool) -> Result<ParsedMdictIndex> 
             decomp_size,
             decomp_offset: cur_decomp_offset,
         });
-        cur_file_offset += comp_size;
-        cur_decomp_offset += decomp_size;
+        cur_file_offset = cur_file_offset
+            .checked_add(comp_size)
+            .ok_or_else(|| anyhow::anyhow!("Record file offset overflow"))?;
+        cur_decomp_offset = cur_decomp_offset
+            .checked_add(decomp_size)
+            .ok_or_else(|| anyhow::anyhow!("Record decompressed offset overflow"))?;
     }
 
-    // Compute exact record lengths from adjacent offsets
+    // Compute exact record lengths from sorted unique offsets so shared offsets
+    // (multiple keys pointing to one record) and out-of-order key tables still get full lengths.
     let total_decomp_size = cur_decomp_offset;
+    let mut unique_offsets: Vec<u64> = raw_entries.iter().map(|(off, _)| *off).collect();
+    unique_offsets.sort_unstable();
+    unique_offsets.dedup();
+
     let mut entries = Vec::with_capacity(raw_entries.len());
-    for i in 0..raw_entries.len() {
-        let (offset, ref key) = raw_entries[i];
-        let next_offset = if i + 1 < raw_entries.len() {
-            raw_entries[i + 1].0
-        } else {
-            total_decomp_size
+    for (offset, key) in raw_entries {
+        let next_offset = match unique_offsets.binary_search(&offset) {
+            Ok(idx) => unique_offsets
+                .get(idx + 1)
+                .copied()
+                .unwrap_or(total_decomp_size),
+            Err(_) => total_decomp_size,
         };
         let length = next_offset.saturating_sub(offset);
         entries.push(IndexedKeyEntry {
-            key: key.clone(),
+            key,
             offset,
             length,
         });
@@ -432,6 +548,9 @@ pub fn read_record_bytes(
     if record_length == 0 || record_blocks.is_empty() {
         return Ok(Vec::new());
     }
+    if record_length > MAX_DECOMP_BYTES as u64 {
+        bail!("Record length {} exceeds safety limit", record_length);
+    }
 
     // Binary search for the first block where decomp_offset + decomp_size > record_offset
     let mut block_idx = match record_blocks.binary_search_by(|b| {
@@ -447,17 +566,43 @@ pub fn read_record_bytes(
         Err(_) => bail!("Record offset {} out of range", record_offset),
     };
 
-    let mut file = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
-    let mut result = Vec::with_capacity(record_length as usize);
+    let mut file_opt: Option<File> = None;
+    let mut result = Vec::with_capacity((record_length as usize).min(1024 * 1024));
     let mut remaining = record_length as usize;
     let mut current_pos = record_offset;
+    let path_buf = path.to_path_buf();
 
     while remaining > 0 && block_idx < record_blocks.len() {
         let blk = &record_blocks[block_idx];
-        file.seek(SeekFrom::Start(blk.file_offset))?;
-        let mut comp_buf = vec![0u8; blk.comp_size as usize];
-        file.read_exact(&mut comp_buf)?;
-        let decomp = decompress_block(&comp_buf, blk.decomp_size as usize)?;
+        if blk.comp_size > (MAX_DECOMP_BYTES as u64) * 2 {
+            bail!("Record compressed block size {} exceeds safety limit", blk.comp_size);
+        }
+
+        let cache_key = (path_buf.clone(), blk.file_offset);
+        let decomp = if let Some(cached) = BLOCK_CACHE
+            .lock()
+            .ok()
+            .and_then(|mut c| c.get(&cache_key))
+        {
+            cached
+        } else {
+            let file = match file_opt.as_mut() {
+                Some(f) => f,
+                None => {
+                    let f = File::open(path)
+                        .with_context(|| format!("Cannot open {}", path.display()))?;
+                    file_opt.insert(f)
+                }
+            };
+            file.seek(SeekFrom::Start(blk.file_offset))?;
+            let mut comp_buf = vec![0u8; blk.comp_size as usize];
+            file.read_exact(&mut comp_buf)?;
+            let decoded = Arc::new(decompress_block(&comp_buf, blk.decomp_size as usize)?);
+            if let Ok(mut c) = BLOCK_CACHE.lock() {
+                c.insert(cache_key, Arc::clone(&decoded));
+            }
+            decoded
+        };
 
         let local_start = (current_pos - blk.decomp_offset) as usize;
         if local_start >= decomp.len() {
@@ -515,14 +660,18 @@ pub fn mdd_protocol_base(dict_id: i64) -> String {
 pub fn rewrite_mdx_html(raw_html: &str, dict_id: i64) -> String {
     let base = mdd_protocol_base(dict_id);
 
-    // 1. Rewrite sound:// links -> clickable data-lex-sound attribute
+    // 1. Rewrite sound:// links -> clickable data-lex-sound attribute (href) or direct mdd URL (src)
     let html = RE_SOUND.replace_all(raw_html, |caps: &regex::Captures| {
-        let clean = caps[1].trim_start_matches('/').replace('\\', "/");
+        let clean = caps[1].trim_start_matches(['/', '\\']).replace('\\', "/");
         format!(
             r#"href="javascript:void(0)" data-lex-sound="{}{}""#,
             base,
             escape_html_attr(&clean)
         )
+    });
+    let html = RE_SOUND_SRC.replace_all(&html, |caps: &regex::Captures| {
+        let clean = caps[1].trim_start_matches(['/', '\\']).replace('\\', "/");
+        format!(r#"src="{}{}""#, base, escape_html_attr(&clean))
     });
 
     // 2. Rewrite entry:// links -> clickable data-lex-entry attribute (percent-decoded & escaped)
@@ -550,12 +699,41 @@ pub fn rewrite_mdx_html(raw_html: &str, dict_id: i64) -> String {
         {
             return caps[0].to_string();
         }
-        let cleaned = val
-            .strip_prefix("file://")
-            .unwrap_or(val)
-            .trim_start_matches('/')
+        let without_file = if lower.starts_with("file://") {
+            &val["file://".len()..]
+        } else {
+            val
+        };
+        let cleaned = without_file
+            .trim_start_matches(['/', '\\'])
             .replace('\\', "/");
         format!(r#"{}="{}{}""#, attr, base, escape_html_attr(&cleaned))
+    });
+
+    // 4. Rewrite relative CSS url(...) references inside inline styles / <style> blocks
+    let html = RE_CSS_URL.replace_all(&html, |caps: &regex::Captures| {
+        let quote = &caps[1];
+        let val = caps[2].trim();
+        let lower = val.to_ascii_lowercase();
+        if val.is_empty()
+            || lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("data:")
+            || lower.starts_with("mdd://")
+            || lower.starts_with('#')
+        {
+            return caps[0].to_string();
+        }
+        let without_file = if lower.starts_with("file://") {
+            &val["file://".len()..]
+        } else {
+            val
+        };
+        let cleaned = without_file
+            .trim_start_matches(['/', '\\'])
+            .replace('\\', "/");
+        let q = if quote.is_empty() { "\"" } else { quote };
+        format!("url({}{}{}{})", q, base, escape_html_attr(&cleaned), q)
     });
 
     html.into_owned()
@@ -733,9 +911,119 @@ mod tests {
         assert!(rewritten.contains(r#"data-lex-entry="look up""#));
         assert!(rewritten.contains(r#"data-lex-entry="a&quot;b""#));
 
-        let xml = r#"<Dictionary generatedbyengineversion="2.0" Title="Oxford &amp; Co" Encoding="UTF-8" />"#;
+        let xml = r#"<Dictionary generatedbyengineversion='2.0' Title="Oxford &amp; Co" Encoding='UTF-8' />"#;
         assert_eq!(extract_xml_attr(xml, "GeneratedByEngineVersion").as_deref(), Some("2.0"));
         assert_eq!(extract_xml_attr(xml, "Title").as_deref(), Some("Oxford & Co"));
+        assert_eq!(extract_xml_attr(xml, "Encoding").as_deref(), Some("UTF-8"));
         assert_eq!(extract_xml_attr(xml, "Missing"), None);
+
+        let css_html = r#"<div style="background:url(img/bg.png)"><audio src="sound://uk/a.mp3"></audio><link href="FILE:///style.css"/></div>"#;
+        let rew = rewrite_mdx_html(css_html, 9);
+        let base = mdd_protocol_base(9);
+        assert!(rew.contains(&format!(r#"url("{}img/bg.png")"#, base)));
+        assert!(rew.contains(&format!(r#"src="{}uk/a.mp3""#, base)));
+        assert!(rew.contains(&format!(r#"href="{}style.css""#, base)));
+    }
+
+    #[test]
+    fn test_shared_record_offsets_preserve_full_length() -> Result<()> {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("lexbuddy_shared_off_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let mdx_path = dir.join("shared.mdx");
+
+        // Build synthetic MDict v2.0 where "color" and "colour" share the exact same record offset 0
+        let mut out = Vec::new();
+        let xml = "<Dictionary GeneratedByEngineVersion=\"2.0\" Encrypted=\"0\" Encoding=\"UTF-8\" Title=\"Shared\" Description=\"\"/>\0";
+        let header_bytes: Vec<u8> = xml.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        out.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&0u32.to_be_bytes());
+
+        let rec0 = b"<div>shared meaning</div>\0";
+        let rec1 = b"<div>second meaning</div>\0";
+        let mut record_payload = Vec::new();
+        record_payload.extend_from_slice(rec0);
+        let off1 = record_payload.len() as u64;
+        record_payload.extend_from_slice(rec1);
+
+        let mut key_block_plain = Vec::new();
+        for (off, k) in [(0u64, "color"), (0u64, "colour"), (off1, "zebra")] {
+            key_block_plain.extend_from_slice(&off.to_be_bytes());
+            key_block_plain.extend_from_slice(k.as_bytes());
+            key_block_plain.push(0);
+        }
+
+        let compress_zlib = |data: &[u8]| -> Result<Vec<u8>> {
+            let mut block = Vec::new();
+            block.extend_from_slice(&2u32.to_le_bytes());
+            block.extend_from_slice(&0u32.to_le_bytes());
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(data)?;
+            block.extend_from_slice(&enc.finish()?);
+            Ok(block)
+        };
+
+        let key_block_comp = compress_zlib(&key_block_plain)?;
+        let mut kbi_plain = Vec::new();
+        kbi_plain.extend_from_slice(&3u64.to_be_bytes());
+        for w in ["color", "zebra"] {
+            kbi_plain.extend_from_slice(&(w.len() as u16).to_be_bytes());
+            kbi_plain.extend_from_slice(w.as_bytes());
+            kbi_plain.push(0);
+        }
+        kbi_plain.extend_from_slice(&(key_block_comp.len() as u64).to_be_bytes());
+        kbi_plain.extend_from_slice(&(key_block_plain.len() as u64).to_be_bytes());
+        let kbi_comp = compress_zlib(&kbi_plain)?;
+
+        out.extend_from_slice(&1u64.to_be_bytes());
+        out.extend_from_slice(&3u64.to_be_bytes());
+        out.extend_from_slice(&(kbi_plain.len() as u64).to_be_bytes());
+        out.extend_from_slice(&(kbi_comp.len() as u64).to_be_bytes());
+        out.extend_from_slice(&(key_block_comp.len() as u64).to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&kbi_comp);
+        out.extend_from_slice(&key_block_comp);
+
+        let rec_block_comp = compress_zlib(&record_payload)?;
+        out.extend_from_slice(&1u64.to_be_bytes());
+        out.extend_from_slice(&3u64.to_be_bytes());
+        out.extend_from_slice(&16u64.to_be_bytes());
+        out.extend_from_slice(&(rec_block_comp.len() as u64).to_be_bytes());
+        out.extend_from_slice(&(rec_block_comp.len() as u64).to_be_bytes());
+        out.extend_from_slice(&(record_payload.len() as u64).to_be_bytes());
+        out.extend_from_slice(&rec_block_comp);
+
+        fs::write(&mdx_path, out)?;
+
+        let parsed = parse_mdict_index(&mdx_path, false)?;
+        assert_eq!(parsed.entries.len(), 3);
+        assert_eq!(parsed.entries[0].length, rec0.len() as u64);
+        assert_eq!(parsed.entries[1].length, rec0.len() as u64);
+        assert_eq!(parsed.entries[2].length, rec1.len() as u64);
+
+        let html0 = read_mdx_entry_html(
+            &mdx_path,
+            &parsed.record_blocks,
+            &parsed.header.encoding,
+            parsed.entries[0].offset,
+            parsed.entries[0].length,
+        )?;
+        let html1 = read_mdx_entry_html(
+            &mdx_path,
+            &parsed.record_blocks,
+            &parsed.header.encoding,
+            parsed.entries[1].offset,
+            parsed.entries[1].length,
+        )?;
+        assert_eq!(html0, "<div>shared meaning</div>");
+        assert_eq!(html1, "<div>shared meaning</div>");
+
+        clear_block_cache();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

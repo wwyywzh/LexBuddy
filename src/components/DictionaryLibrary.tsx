@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
@@ -31,10 +31,32 @@ export function DictionaryLibrary({
   onRefresh,
 }: DictionaryLibraryProps) {
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showNotice = (msg: string) => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    setNoticeMsg(msg);
+    noticeTimerRef.current = window.setTimeout(() => {
+      setNoticeMsg(null);
+      noticeTimerRef.current = null;
+    }, 2400);
+  };
 
   const handleImport = async () => {
     setErrorMsg(null);
+    setNoticeMsg(null);
     try {
       const selected = await open({
         multiple: true,
@@ -48,6 +70,7 @@ export function DictionaryLibrary({
       setBusyMsg(`正在建立 SQLite 索引（共 ${paths.length} 个词典，大词典仅需数秒）...`);
       await api.importMdxFiles(paths);
       await onRefresh();
+      showNotice(`成功导入 ${paths.length} 本词典`);
     } catch (e) {
       setErrorMsg(String(e));
     } finally {
@@ -57,40 +80,55 @@ export function DictionaryLibrary({
 
   const handleScanLocal = async () => {
     setErrorMsg(null);
+    setNoticeMsg(null);
     setBusyMsg("正在扫描同级 dicts/ 文件夹...");
     try {
       const added = await api.scanLocalDicts();
       await onRefresh();
       if (added.length === 0) {
-        setBusyMsg("扫描完成：未发现新的 .mdx 词典文件");
-        setTimeout(() => setBusyMsg(null), 2000);
-        return;
+        showNotice("扫描完成：未发现新的 .mdx 词典文件");
+      } else {
+        showNotice(`已自动导入 ${added.length} 本本地词典`);
       }
-      setBusyMsg(`已自动导入 ${added.length} 本本地词典`);
-      setTimeout(() => setBusyMsg(null), 2200);
     } catch (e) {
       setErrorMsg(String(e));
+    } finally {
       setBusyMsg(null);
     }
   };
 
   const handleToggle = async (dict: DictionaryInfo) => {
-    await api.setDictionaryEnabled(dict.id, !dict.enabled);
-    await onRefresh();
+    setErrorMsg(null);
+    try {
+      await api.setDictionaryEnabled(dict.id, !dict.enabled);
+      await onRefresh();
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
   };
 
   const handleDelete = async (dict: DictionaryInfo) => {
-    await api.deleteDictionary(dict.id);
-    await onRefresh();
+    setErrorMsg(null);
+    try {
+      await api.deleteDictionary(dict.id);
+      await onRefresh();
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
   };
 
   const handleMove = async (index: number, delta: -1 | 1) => {
     const target = index + delta;
     if (target < 0 || target >= dictionaries.length) return;
-    const ids = dictionaries.map((d) => d.id);
-    [ids[index], ids[target]] = [ids[target], ids[index]];
-    await api.reorderDictionaries(ids);
-    await onRefresh();
+    setErrorMsg(null);
+    try {
+      const ids = dictionaries.map((d) => d.id);
+      [ids[index], ids[target]] = [ids[target], ids[index]];
+      await api.reorderDictionaries(ids);
+      await onRefresh();
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
   };
 
   return (
@@ -151,6 +189,15 @@ export function DictionaryLibrary({
         >
           <span className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin shrink-0" />
           <span>{busyMsg}</span>
+        </div>
+      )}
+
+      {noticeMsg && !busyMsg && (
+        <div
+          className="px-3.5 py-2.5 rounded-xl text-xs"
+          style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+        >
+          {noticeMsg}
         </div>
       )}
 

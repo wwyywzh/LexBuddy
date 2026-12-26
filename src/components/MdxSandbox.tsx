@@ -83,6 +83,15 @@ export function MdxSandbox({
     return () => window.removeEventListener("message", handler);
   }, [frameId, onJumpWord]);
 
+  useEffect(() => {
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
+    };
+  }, []);
+
   const srcDoc = useMemo(() => {
     const basePx = FONT_PX_MAP[fontSize] ?? 14;
     const palette = ACCENT_MAP[colorTheme] ?? ACCENT_MAP.cobalt;
@@ -117,6 +126,7 @@ export function MdxSandbox({
 <html>
 <head>
 <meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src http://mdd.localhost mdd: data:; style-src 'unsafe-inline' http://mdd.localhost mdd:; font-src http://mdd.localhost mdd: data:; media-src http://mdd.localhost mdd: data:; script-src 'unsafe-inline' http://mdd.localhost mdd:;" />
 <style>
   * { box-sizing: border-box; }
   html, body {
@@ -127,6 +137,10 @@ export function MdxSandbox({
     line-height: 1.65;
     overflow: hidden;
     word-break: break-word;
+  }
+  #lex-root {
+    overflow-x: auto;
+    overflow-y: hidden;
   }
   hr.lex-entry-sep {
     border: 0;
@@ -165,6 +179,8 @@ export function MdxSandbox({
   if (typeof ResizeObserver !== 'undefined') {
     var ro = new ResizeObserver(reportHeight);
     ro.observe(document.body);
+    var rootEl = document.getElementById('lex-root');
+    if (rootEl) ro.observe(rootEl);
   }
   window.addEventListener('load', reportHeight);
   setTimeout(reportHeight, 60);

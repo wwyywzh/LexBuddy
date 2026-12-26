@@ -27,7 +27,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; img-src 'self' data: http://mdd.localhost mdd:; media-src 'self' blob: http://mdd.localhost mdd:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' data: about:; connect-src 'self' ipc: http://ipc.localhost http://mdd.localhost mdd:"
     }
   },
   "bundle": {

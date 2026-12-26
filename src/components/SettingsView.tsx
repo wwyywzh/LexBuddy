@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -91,6 +91,7 @@ export function SettingsView({
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setDraft(config);
@@ -100,28 +101,43 @@ export function SettingsView({
     setSection(initialSection);
   }, [initialSection]);
 
-  // Revert unsaved appearance previews when navigating away from Settings
+  // Revert unsaved appearance previews and clear timers when navigating away from Settings
   useEffect(() => {
     return () => {
       onResetPreview();
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
     };
   }, [onResetPreview]);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     listen<UpdateProgressEvent>("updater://progress", (e) => {
       setUpdateProgress(e.payload);
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);
 
   const showToast = (ok: boolean, msg: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToast({ ok, msg });
-    setTimeout(() => setToast(null), 2600);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 2600);
   };
 
   const updateAppearanceDraft = (
@@ -179,9 +195,7 @@ export function SettingsView({
     setCheckingUpdate(true);
     setUpdateError(null);
     try {
-      const saved = await api.saveConfig(draft);
-      onConfigSaved(saved);
-      const res = await api.checkUpdate();
+      const res = await api.checkUpdate(draft.updater, draft.network);
       setUpdateInfo(res);
     } catch (e) {
       setUpdateError(String(e));
@@ -195,11 +209,27 @@ export function SettingsView({
     setInstallingUpdate(true);
     setUpdateError(null);
     try {
+      // Persist updater/network edits only (merged onto saved config) without saving unrelated drafts
+      const updaterOrNetChanged =
+        JSON.stringify(draft.updater) !== JSON.stringify(config.updater) ||
+        JSON.stringify(draft.network) !== JSON.stringify(config.network);
+      if (updaterOrNetChanged) {
+        const saved = await api.saveConfig({
+          ...config,
+          updater: draft.updater,
+          network: draft.network,
+        });
+        onConfigSaved(saved);
+      }
       await api.installPortableUpdate();
     } catch (e) {
       setUpdateError(String(e));
       setInstallingUpdate(false);
     }
+  };
+
+  const handleOpenRelease = (url: string) => {
+    openUrl(url).catch((e) => setUpdateError(`无法打开浏览器链接: ${String(e)}`));
   };
 
   const inputCls =
@@ -428,15 +458,17 @@ export function SettingsView({
               )}
 
               <div className="pt-1 space-y-2.5">
-                <label className="flex items-center gap-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={draft.auto_start}
-                    onChange={(e) => setDraft({ ...draft, auto_start: e.target.checked })}
-                    className="accent-blue-600"
-                  />
-                  <span>Windows 开机自动启动并静默最小化到系统托盘（无需管理员权限）</span>
-                </label>
+                {(!runtimeInfo || runtimeInfo.platform === "windows") && (
+                  <label className="flex items-center gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={draft.auto_start}
+                      onChange={(e) => setDraft({ ...draft, auto_start: e.target.checked })}
+                      className="accent-blue-600"
+                    />
+                    <span>Windows 开机自动启动并静默最小化到系统托盘（无需管理员权限）</span>
+                  </label>
+                )}
 
                 <label className="flex items-center gap-2.5 cursor-pointer">
                   <input
@@ -959,7 +991,7 @@ export function SettingsView({
                       </span>
                     </div>
                     <button
-                      onClick={() => openUrl(updateInfo.release_url)}
+                      onClick={() => handleOpenRelease(updateInfo.release_url)}
                       className="inline-flex items-center gap-1 cursor-pointer hover:underline"
                       style={{ color: "var(--accent-text)" }}
                     >
@@ -1017,7 +1049,7 @@ export function SettingsView({
                         </button>
                       ) : (
                         <button
-                          onClick={() => openUrl(updateInfo.release_url)}
+                          onClick={() => handleOpenRelease(updateInfo.release_url)}
                           className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-medium text-white cursor-pointer"
                           style={{ background: "var(--accent)" }}
                         >

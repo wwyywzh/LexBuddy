@@ -19,14 +19,19 @@ impl AppPaths {
     /// right next to the executable. Otherwise fall back to the OS AppData directory.
     pub fn resolve() -> Self {
         let raw_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("LexBuddy"));
-        let exe_path = normalize_path(&raw_exe);
+        let canon_exe = fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+        let exe_path = normalize_path(&canon_exe);
         let exe_dir = exe_path
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
 
+        // If an NSIS uninstaller resides next to the executable, treat this as a standard
+        // installed build rather than a portable folder (NSIS currentUser installs under
+        // %LOCALAPPDATA%, which is writable by the current user).
+        let is_nsis_install = has_nsis_uninstaller(&exe_dir);
         let portable_data = exe_dir.join("data");
-        let is_portable = can_write_dir(&portable_data);
+        let is_portable = !is_nsis_install && can_write_dir(&portable_data);
 
         let data_dir = if is_portable {
             portable_data
@@ -68,7 +73,14 @@ impl AppPaths {
         old_name.push(".old");
         let old_path = PathBuf::from(old_name);
         if old_path.exists() {
-            let _ = fs::remove_file(&old_path);
+            for attempt in 0..5 {
+                if fs::remove_file(&old_path).is_ok() || !old_path.exists() {
+                    break;
+                }
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+            }
         }
         let mut new_name = self.exe_path.as_os_str().to_os_string();
         new_name.push(".new");
@@ -85,8 +97,7 @@ impl AppPaths {
     pub fn to_stored_path(&self, path: &Path) -> (String, bool) {
         let norm_base = normalize_path(&self.exe_dir);
         let norm_target = normalize_path(path);
-        if let Ok(rel) = norm_target.strip_prefix(&norm_base) {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if let Some(rel_str) = strip_prefix_portable(&norm_target, &norm_base) {
             (rel_str, true)
         } else {
             (norm_target.to_string_lossy().to_string(), false)
@@ -120,6 +131,41 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     let stripped = strip_verbatim_prefix_str(&raw);
     PathBuf::from(stripped)
+}
+
+fn has_nsis_uninstaller(exe_dir: &Path) -> bool {
+    exe_dir.join("uninstall.exe").is_file() || exe_dir.join("Uninstall.exe").is_file()
+}
+
+/// Strip `base` from `target` returning a `/`-separated relative path string.
+/// Handles case-insensitive drive/folder matching on Windows-style paths.
+pub fn strip_prefix_portable(target: &Path, base: &Path) -> Option<String> {
+    if let Ok(rel) = target.strip_prefix(base) {
+        return Some(rel.to_string_lossy().replace('\\', "/"));
+    }
+    let base_norm = base
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    let target_norm = target.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) || is_windows_drive_path(&base_norm) {
+        let base_lower = base_norm.to_ascii_lowercase();
+        let target_lower = target_norm.to_ascii_lowercase();
+        if target_lower == base_lower {
+            return Some(String::new());
+        }
+        let prefix_with_slash = format!("{}/", base_lower);
+        if target_lower.starts_with(&prefix_with_slash) {
+            return Some(target_norm[prefix_with_slash.len()..].to_string());
+        }
+    }
+    None
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
 fn can_write_dir(dir: &Path) -> bool {
@@ -171,5 +217,20 @@ mod tests {
         let (stored, is_rel) = paths.to_stored_path(Path::new("/app/dicts/test.mdx"));
         assert!(is_rel);
         assert_eq!(stored, "dicts/test.mdx");
+    }
+
+    #[test]
+    fn test_strip_prefix_portable_windows_case_insensitive() {
+        let rel = strip_prefix_portable(
+            Path::new(r"C:\Tools\LexBuddy\dicts\Oxford.mdx"),
+            Path::new(r"c:\tools\lexbuddy"),
+        );
+        assert_eq!(rel.as_deref(), Some("dicts/Oxford.mdx"));
+
+        let unrelated = strip_prefix_portable(
+            Path::new(r"C:\Tools\LexBuddyOther\dicts\Oxford.mdx"),
+            Path::new(r"c:\tools\lexbuddy"),
+        );
+        assert_eq!(unrelated, None);
     }
 }

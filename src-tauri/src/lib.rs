@@ -22,7 +22,7 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-use crate::config::{AiConfig, AppConfig, NetworkConfig};
+use crate::config::{AiConfig, AppConfig, NetworkConfig, UpdaterConfig};
 use crate::db::{Database, DefinitionResult, DictionaryInfo, HistoryItem, SuggestionItem, VocabItem};
 use crate::paths::AppPaths;
 use crate::updater::{UpdateCheckResult, CURRENT_VERSION};
@@ -42,6 +42,7 @@ pub struct AppState {
     pub hotkey_error: Mutex<Option<String>>,
     pub pending_open: Mutex<Option<PendingOpen>>,
     pub ai_cancel_tx: Mutex<tokio::sync::watch::Sender<String>>,
+    pub ai_http_client: Mutex<Option<(NetworkConfig, reqwest::Client)>>,
     pub allow_exit: AtomicBool,
 }
 
@@ -239,7 +240,8 @@ fn save_config(app: AppHandle, state: State<'_, AppState>, new_config: AppConfig
     };
 
     let new_hk = new_config.hotkey.trim();
-    if new_hk != old_hotkey.trim() {
+    let hotkey_changed = new_hk != old_hotkey.trim();
+    if hotkey_changed {
         if new_hk.is_empty() {
             unregister_hotkey(&app);
             *state.hotkey_error.lock().unwrap() = None;
@@ -248,15 +250,38 @@ fn save_config(app: AppHandle, state: State<'_, AppState>, new_config: AppConfig
             *state.hotkey_error.lock().unwrap() = None;
         }
     }
-    if new_config.auto_start != old_autostart {
-        autostart::set_autostart(new_config.auto_start, &state.paths.exe_path)
-            .map_err(|e| format!("更新开机自启失败: {}", e))?;
+
+    let rollback_hotkey = || {
+        if hotkey_changed {
+            let old_trimmed = old_hotkey.trim();
+            if old_trimmed.is_empty() {
+                unregister_hotkey(&app);
+            } else {
+                let _ = register_hotkey(&app, old_trimmed);
+            }
+        }
+    };
+
+    let autostart_changed = new_config.auto_start != old_autostart;
+    if autostart_changed {
+        if let Err(e) = autostart::set_autostart(new_config.auto_start, &state.paths.exe_path) {
+            rollback_hotkey();
+            return Err(format!("更新开机自启失败: {}", e));
+        }
     }
 
-    new_config
-        .save(&state.paths.config_path)
-        .map_err(|e| e.to_string())?;
-    *state.config.lock().unwrap() = new_config.clone();
+    {
+        let mut guard = state.config.lock().unwrap();
+        if let Err(e) = new_config.save(&state.paths.config_path) {
+            drop(guard);
+            if autostart_changed {
+                let _ = autostart::set_autostart(old_autostart, &state.paths.exe_path);
+            }
+            rollback_hotkey();
+            return Err(e.to_string());
+        }
+        *guard = new_config.clone();
+    }
 
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_always_on_top(new_config.always_on_top);
@@ -336,11 +361,11 @@ fn set_dictionary_enabled(state: State<'_, AppState>, dict_id: i64, enabled: boo
 }
 
 #[tauri::command]
-fn delete_dictionary(state: State<'_, AppState>, dict_id: i64) -> Result<(), String> {
-    state
-        .db
-        .delete_dictionary(dict_id)
-        .map_err(|e| e.to_string())
+async fn delete_dictionary(state: State<'_, AppState>, dict_id: i64) -> Result<(), String> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.delete_dictionary(dict_id).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -415,6 +440,28 @@ fn ask_ai_stream(
         let _ = tx.send(request_id.clone());
         tx.subscribe()
     };
+    let cached_client = {
+        let mut guard = state.ai_http_client.lock().unwrap();
+        let existing = match *guard {
+            Some((ref prev_net, ref client)) if prev_net == &net_cfg => Some(client.clone()),
+            _ => None,
+        };
+        match existing {
+            Some(client) => Some(client),
+            None => match net::build_streaming_http_client(
+                &net_cfg,
+                net_cfg.apply_to_ai,
+                Duration::from_secs(20),
+                None,
+            ) {
+                Ok(client) => {
+                    *guard = Some((net_cfg.clone(), client.clone()));
+                    Some(client)
+                }
+                Err(_) => None,
+            },
+        }
+    };
     let db = state.db.clone();
     let bypass = bypass_cache.unwrap_or(false);
 
@@ -424,6 +471,7 @@ fn ask_ai_stream(
             db,
             cfg,
             net_cfg,
+            cached_client,
             request_id.clone(),
             query,
             bypass,
@@ -474,11 +522,17 @@ fn clear_ai_cache(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn check_update(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
-    let (cfg, net_cfg) = {
+async fn check_update(
+    state: State<'_, AppState>,
+    updater_config: Option<UpdaterConfig>,
+    network_config: Option<NetworkConfig>,
+) -> Result<UpdateCheckResult, String> {
+    let (saved_upd, saved_net) = {
         let guard = state.config.lock().unwrap();
         (guard.updater.clone(), guard.network.clone())
     };
+    let cfg = updater_config.unwrap_or(saved_upd);
+    let net_cfg = network_config.unwrap_or(saved_net);
     let paths = state.paths.clone();
     updater::check_for_updates(&cfg, &net_cfg, &paths)
         .await
@@ -527,6 +581,7 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
         hotkey_error: Mutex::new(None),
         pending_open: Mutex::new(None),
         ai_cancel_tx: Mutex::new(ai_cancel_tx),
+        ai_http_client: Mutex::new(None),
         allow_exit: AtomicBool::new(false),
     };
 
@@ -667,6 +722,7 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
                         if let Some(win) = handle_for_sleep.get_webview_window("main") {
                             if !win.is_visible().unwrap_or(false) {
                                 let _ = win.destroy();
+                                crate::mdx::parser::clear_block_cache();
                                 *state.hidden_since.lock().unwrap() = None;
                             }
                         }
