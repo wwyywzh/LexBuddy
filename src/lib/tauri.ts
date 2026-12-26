@@ -5,6 +5,7 @@ import type {
   DefinitionResult,
   DictionaryInfo,
   HistoryItem,
+  NetworkConfig,
   RuntimeInfo,
   SuggestionItem,
   UpdateCheckResult,
@@ -46,8 +47,10 @@ export const api = {
 
   askAiStream: (requestId: string, query: string, bypassCache = false) =>
     invoke<void>("ask_ai_stream", { requestId, query, bypassCache }),
-  testAiConfig: (aiConfig: AiConfig) =>
-    invoke<string>("test_ai_config", { aiConfig }),
+  testAiConfig: (aiConfig: AiConfig, networkConfig?: NetworkConfig) =>
+    invoke<string>("test_ai_config", { aiConfig, networkConfig }),
+  testNetworkProxy: (networkConfig: NetworkConfig) =>
+    invoke<string>("test_network_proxy", { networkConfig }),
   clearAiCache: () => invoke<void>("clear_ai_cache"),
 
   checkUpdate: () => invoke<UpdateCheckResult>("check_update"),

@@ -4,20 +4,46 @@ interface MdxSandboxProps {
   html: string;
   dictId: number;
   isDark: boolean;
+  fontSize?: string;
+  colorTheme?: string;
   onJumpWord: (word: string) => void;
 }
+
+const FONT_PX_MAP: Record<string, number> = {
+  small: 12.5,
+  normal: 14,
+  large: 16,
+  xlarge: 18.5,
+};
+
+const ACCENT_MAP: Record<string, { light: string; dark: string; softLight: string; softDark: string }> = {
+  cobalt: { light: "#1d4ed8", dark: "#93c5fd", softLight: "rgba(37,99,235,0.10)", softDark: "rgba(59,130,246,0.18)" },
+  emerald: { light: "#047857", dark: "#6ee7b7", softLight: "rgba(5,150,105,0.12)", softDark: "rgba(16,185,129,0.18)" },
+  violet: { light: "#6d28d9", dark: "#c4b5fd", softLight: "rgba(124,58,237,0.11)", softDark: "rgba(139,92,246,0.18)" },
+  amber: { light: "#b45309", dark: "#fcd34d", softLight: "rgba(217,119,6,0.13)", softDark: "rgba(245,158,11,0.18)" },
+  rose: { light: "#be123c", dark: "#fda4af", softLight: "rgba(225,29,72,0.11)", softDark: "rgba(244,63,94,0.18)" },
+  slate: { light: "#1e293b", dark: "#e2e8f0", softLight: "rgba(51,65,85,0.12)", softDark: "rgba(148,163,184,0.18)" },
+};
 
 /**
  * Isolated iframe renderer for MDX dictionary HTML.
  * - Prevents third-party MDX CSS from leaking into LexBuddy's UI or other dictionaries.
  * - Auto-sizes smoothly via ResizeObserver + postMessage.
+ * - Syncs font size and color palette cleanly with LexBuddy appearance settings.
  * - Intercepts `data-lex-sound` (audio playback from `.mdd`) and `data-lex-entry` (jump to word).
  */
-export function MdxSandbox({ html, dictId, isDark, onJumpWord }: MdxSandboxProps) {
+export function MdxSandbox({
+  html,
+  dictId,
+  isDark,
+  fontSize = "normal",
+  colorTheme = "cobalt",
+  onJumpWord,
+}: MdxSandboxProps) {
   const [height, setHeight] = useState<number>(120);
   const frameId = useMemo(
     () => `mdx-${dictId}-${Math.random().toString(36).slice(2, 8)}`,
-    [dictId, html],
+    [dictId, html, fontSize, colorTheme, isDark],
   );
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -47,22 +73,31 @@ export function MdxSandbox({ html, dictId, isDark, onJumpWord }: MdxSandboxProps
   }, [frameId, onJumpWord]);
 
   const srcDoc = useMemo(() => {
+    const basePx = FONT_PX_MAP[fontSize] ?? 14;
+    const palette = ACCENT_MAP[colorTheme] ?? ACCENT_MAP.cobalt;
+    const linkColor = isDark ? palette.dark : palette.light;
+    const soundBg = isDark ? palette.softDark : palette.softLight;
+    const textColor = isDark
+      ? "#e2e8f0"
+      : colorTheme === "amber"
+        ? "#292118"
+        : "#0f172a";
+
     const darkCss = isDark
       ? `
-        html, body { background: transparent !important; color: #e2e8f0 !important; }
-        a { color: #93c5fd; }
+        html, body { background: transparent !important; color: ${textColor} !important; }
+        a { color: ${linkColor}; }
         img { max-width: 100%; height: auto; }
-        /* Gentle darkening for legacy inline light backgrounds */
         [style*="background:#fff"], [style*="background: #fff"],
         [style*="background-color:#fff"], [style*="background-color: #fff"],
         [style*="background-color: white"], [style*="background: white"] {
           background-color: rgba(255,255,255,0.05) !important;
-          color: #e2e8f0 !important;
+          color: ${textColor} !important;
         }
       `
       : `
-        html, body { background: transparent !important; color: #0f172a !important; }
-        a { color: #1d4ed8; }
+        html, body { background: transparent !important; color: ${textColor} !important; }
+        a { color: ${linkColor}; }
         img { max-width: 100%; height: auto; }
       `;
 
@@ -76,7 +111,7 @@ export function MdxSandbox({ html, dictId, isDark, onJumpWord }: MdxSandboxProps
     margin: 0;
     padding: 2px 0;
     font-family: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-    font-size: 13.5px;
+    font-size: ${basePx}px;
     line-height: 1.65;
     overflow: hidden;
     word-break: break-word;
@@ -87,9 +122,9 @@ export function MdxSandbox({ html, dictId, isDark, onJumpWord }: MdxSandboxProps
     padding: 1px 6px;
     border-radius: 6px;
     text-decoration: none;
-    background: ${isDark ? "rgba(59,130,246,0.18)" : "rgba(37,99,235,0.10)"};
-    color: ${isDark ? "#93c5fd" : "#1d4ed8"};
-    font-size: 12px;
+    background: ${soundBg};
+    color: ${linkColor};
+    font-size: ${Math.max(11, basePx - 1.5)}px;
     margin: 0 2px;
   }
   a[data-lex-entry] {
@@ -142,7 +177,7 @@ export function MdxSandbox({ html, dictId, isDark, onJumpWord }: MdxSandboxProps
 </script>
 </body>
 </html>`;
-  }, [html, isDark, frameId]);
+  }, [html, isDark, fontSize, colorTheme, frameId]);
 
   return (
     <iframe

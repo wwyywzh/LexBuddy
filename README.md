@@ -15,10 +15,12 @@
 - **内置 OpenAI Compatible API**：
   - 兼容 OpenAI、DeepSeek、OpenRouter、硅基流动、本地 Ollama 等任意 OpenAI 格式接口；
   - Rust 后端直连 SSE 流式输出，支持「手动触发 / 长句自动触发 / 总是触发」与本地 SQLite 缓存省 Token。
-- **真·便携模式 & 原地在线自升级**：
+- **真·便携模式、网络代理 & 原地在线自升级**：
   - 把单个 `LexBuddy-*-windows-x64-portable.exe` 放进 C 盘任意自建目录（如 `C:\Tools\LexBuddy\`）即可直接运行；
   - 配置、索引库和 WebView2 缓存全部保存在同级 `data/` 目录，词典可放在同级 `dicts/`（自动扫描、相对路径）或外部任意盘符引用；
-  - 内置 GitHub Releases 更新检查与 SHA-256 校验，支持 Windows 便携单文件**原地替换并自动重启升级**（支持可选国内加速镜像前缀）。
+  - 内置**可配置网络代理**（系统代理 / 直连 / 自定义 HTTP、HTTPS、SOCKS5 代理），可独立控制是否作用于 OpenAI API 与在线升级；
+  - 内置 **6 套明暗自适应配色主题**（晴空蓝、森氧绿、暮光紫、暖纸杏、绯樱红、极简墨）与 **4 档全局字号**（小 / 正常 / 大 / 很大，同步作用于界面与 MDX 词典正文）；
+  - 内置 GitHub Releases 更新检查与 SHA-256 校验，支持 Windows 便携单文件**原地替换并自动重启升级**（支持代理与可选加速镜像前缀）。
 
 ## 便携目录结构示例
 

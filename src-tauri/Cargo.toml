@@ -1,6 +1,6 @@
 [package]
 name = "lexbuddy"
-version = "0.1.0"
+version = "0.1.1"
 description = "LexBuddy - Lightweight system-tray desktop dictionary with MDX/MDD and OpenAI-compatible AI support"
 authors = ["wwyywzh"]
 edition = "2021"
@@ -23,7 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "sync"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks"] }
 futures-util = "0.3"
 flate2 = "1"
 ripemd = "0.1"

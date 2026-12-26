@@ -18,9 +18,10 @@ import {
 } from "lucide-react";
 
 import { AiCard } from "./components/AiCard";
+import { BrandIcon } from "./components/BrandIcon";
 import { DictionaryLibrary } from "./components/DictionaryLibrary";
 import { MdxSandbox } from "./components/MdxSandbox";
-import { SettingsView } from "./components/SettingsView";
+import { SettingsView, type SettingsSection } from "./components/SettingsView";
 import { api } from "./lib/tauri";
 import type {
   AiChunkEvent,
@@ -49,9 +50,12 @@ export default function App() {
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null);
   const [mode, setMode] = useState<WindowMode>("mini");
   const [nav, setNav] = useState<NavTab>("lookup");
-  const [settingsSection, setSettingsSection] = useState<"general" | "ai" | "updater">("general");
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
   const [sidebarTab, setSidebarTab] = useState<"suggest" | "history">("suggest");
   const [isDark, setIsDark] = useState(false);
+  const [appearancePreview, setAppearancePreview] = useState<
+    Partial<Pick<AppConfig, "theme" | "color_theme" | "font_size">>
+  >({});
 
   const [dictionaries, setDictionaries] = useState<DictionaryInfo[]>([]);
   const [history, setHistory] = useState<HistoryItem[]>([]);
@@ -77,6 +81,9 @@ export default function App() {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const vocabSet = useMemo(() => new Set(vocab.map((v) => v.word.toLowerCase())), [vocab]);
+  const activeThemePref = appearancePreview.theme ?? config?.theme ?? "system";
+  const activePalette = appearancePreview.color_theme ?? config?.color_theme ?? "cobalt";
+  const activeFontSize = appearancePreview.font_size ?? config?.font_size ?? "normal";
 
   const refreshData = useCallback(async () => {
     const [dicts, hist, voc] = await Promise.all([
@@ -89,19 +96,20 @@ export default function App() {
     setVocab(voc);
   }, []);
 
-  // Theme sync
+  // Appearance sync: light/dark + color palette + font size tier
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {
-      const pref = config?.theme ?? "system";
-      const dark = pref === "dark" || (pref === "system" && media.matches);
+      const dark = activeThemePref === "dark" || (activeThemePref === "system" && media.matches);
       setIsDark(dark);
       document.documentElement.classList.toggle("dark", dark);
+      document.documentElement.setAttribute("data-palette", activePalette);
+      document.documentElement.setAttribute("data-font-size", activeFontSize);
     };
     apply();
     media.addEventListener("change", apply);
     return () => media.removeEventListener("change", apply);
-  }, [config?.theme]);
+  }, [activeThemePref, activePalette, activeFontSize]);
 
   // Initial load + silent update check
   useEffect(() => {
@@ -361,19 +369,13 @@ export default function App() {
         }}
       >
         <div data-tauri-drag-region className="flex items-center gap-2 min-w-0">
-          <span
-            data-tauri-drag-region
-            className="w-5 h-5 rounded-md flex items-center justify-center text-[11px] font-bold text-white shrink-0"
-            style={{ background: "var(--accent)" }}
-          >
-            L
-          </span>
+          <BrandIcon className="w-5 h-5 shrink-0 pointer-events-none" />
           <span data-tauri-drag-region className="text-xs font-semibold tracking-tight truncate">
             LexBuddy
           </span>
           <span
             data-tauri-drag-region
-            className="text-[11px] px-1.5 py-0.5 rounded hidden sm:inline"
+            className="text-xs px-1.5 py-0.5 rounded hidden sm:inline"
             style={{ background: "var(--bg-tag)", color: "var(--text-muted)" }}
           >
             {mode === "mini" ? "迷你查词" : "完整工作台"}
@@ -528,7 +530,13 @@ export default function App() {
               config={config}
               runtimeInfo={runtimeInfo}
               initialSection={settingsSection}
-              onConfigSaved={(saved) => setConfig(saved)}
+              onConfigSaved={(saved) => {
+                setConfig(saved);
+                setAppearancePreview({});
+              }}
+              onPreviewAppearance={(patch) =>
+                setAppearancePreview((prev) => ({ ...prev, ...patch }))
+              }
             />
           </div>
         ) : (
@@ -716,12 +724,7 @@ export default function App() {
               <main className="flex-1 overflow-y-auto p-4 space-y-3">
                 {!activeQuery ? (
                   <div className="h-full flex flex-col items-center justify-center text-center px-4 py-8 space-y-3">
-                    <div
-                      className="w-11 h-11 rounded-2xl flex items-center justify-center"
-                      style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                    >
-                      <BookOpen className="w-5 h-5" />
-                    </div>
+                    <BrandIcon className="w-12 h-12 drop-shadow-sm" />
                     <div className="space-y-1">
                       <div className="text-sm font-semibold">LexBuddy 已就绪</div>
                       <p className="text-xs leading-relaxed max-w-xs" style={{ color: "var(--text-muted)" }}>
@@ -846,13 +849,16 @@ export default function App() {
                                 }}
                               >
                                 <div className="flex items-center gap-2 min-w-0">
-                                  <span className="w-2 h-2 rounded-full bg-blue-500 shrink-0" />
+                                  <span
+                                    className="w-2 h-2 rounded-full shrink-0"
+                                    style={{ background: "var(--accent)" }}
+                                  />
                                   <span className="text-xs font-semibold truncate">
                                     {def.dict_name}
                                   </span>
                                   {def.redirected_from && (
                                     <span
-                                      className="text-[11px] px-1.5 py-0.5 rounded shrink-0"
+                                      className="text-xs px-1.5 py-0.5 rounded shrink-0"
                                       style={{
                                         background: "var(--bg-tag)",
                                         color: "var(--text-muted)",
@@ -875,6 +881,8 @@ export default function App() {
                                     html={def.html}
                                     dictId={def.dict_id}
                                     isDark={isDark}
+                                    fontSize={activeFontSize}
+                                    colorTheme={activePalette}
                                     onJumpWord={(w) => performLookup(w)}
                                   />
                                 </div>

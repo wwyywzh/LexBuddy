@@ -35,7 +35,7 @@ impl Default for AiConfig {
 #[serde(default)]
 pub struct UpdaterConfig {
     pub repo: String,
-    /// Optional GitHub mirror prefix, e.g. "https://gh-proxy.com/" (empty = direct)
+    /// Optional GitHub mirror prefix, e.g. "https://ghfast.top/" (empty = direct)
     pub proxy_prefix: String,
     pub auto_check: bool,
 }
@@ -52,9 +52,35 @@ impl Default for UpdaterConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct NetworkConfig {
+    /// "system" | "direct" | "custom"
+    pub proxy_mode: String,
+    /// Custom proxy URL, e.g. "http://127.0.0.1:7890" or "socks5://127.0.0.1:10808"
+    pub proxy_url: String,
+    pub apply_to_ai: bool,
+    pub apply_to_updater: bool,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            proxy_mode: "system".to_string(),
+            proxy_url: String::new(),
+            apply_to_ai: true,
+            apply_to_updater: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     /// "system" | "light" | "dark"
     pub theme: String,
+    /// "cobalt" | "emerald" | "violet" | "amber" | "rose" | "slate"
+    pub color_theme: String,
+    /// "small" | "normal" | "large" | "xlarge"
+    pub font_size: String,
     /// Global shortcut to toggle lookup window
     pub hotkey: String,
     /// Minutes hidden in tray before destroying WebView to release RAM (0 = never destroy)
@@ -64,6 +90,7 @@ pub struct AppConfig {
     /// "mini" | "workspace"
     pub default_window_mode: String,
     pub always_on_top: bool,
+    pub network: NetworkConfig,
     pub ai: AiConfig,
     pub updater: UpdaterConfig,
 }
@@ -72,12 +99,15 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: "system".to_string(),
+            color_theme: "cobalt".to_string(),
+            font_size: "normal".to_string(),
             hotkey: "Alt+Space".to_string(),
             sleep_after_minutes: 3,
             start_minimized: false,
             auto_start: false,
             default_window_mode: "mini".to_string(),
             always_on_top: false,
+            network: NetworkConfig::default(),
             ai: AiConfig::default(),
             updater: UpdaterConfig::default(),
         }

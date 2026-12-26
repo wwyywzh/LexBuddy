@@ -15,14 +15,27 @@ export interface UpdaterConfig {
   auto_check: boolean;
 }
 
+export interface NetworkConfig {
+  proxy_mode: "system" | "direct" | "custom" | string;
+  proxy_url: string;
+  apply_to_ai: boolean;
+  apply_to_updater: boolean;
+}
+
+export type ColorTheme = "cobalt" | "emerald" | "violet" | "amber" | "rose" | "slate";
+export type FontSizeTier = "small" | "normal" | "large" | "xlarge";
+
 export interface AppConfig {
   theme: "system" | "light" | "dark" | string;
+  color_theme: ColorTheme | string;
+  font_size: FontSizeTier | string;
   hotkey: string;
   sleep_after_minutes: number;
   start_minimized: boolean;
   auto_start: boolean;
   default_window_mode: "mini" | "workspace" | string;
   always_on_top: boolean;
+  network: NetworkConfig;
   ai: AiConfig;
   updater: UpdaterConfig;
 }

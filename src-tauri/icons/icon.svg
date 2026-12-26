@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bgGrad" x1="12%" y1="8%" x2="88%" y2="92%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="52%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="48%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+    <linearGradient id="pageLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E2E8F0"/>
+    </linearGradient>
+    <linearGradient id="pageRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#DBEAFE"/>
+    </linearGradient>
+    <linearGradient id="sparkGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FEF08A"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#1E3A8A" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- Rounded Squircle Base -->
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#bgGrad)"/>
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#gloss)"/>
+  <rect x="13" y="13" width="230" height="230" rx="55" fill="none" stroke="#FFFFFF" stroke-opacity="0.20" stroke-width="2"/>
+
+  <!-- Minimalist Open Book Silhouette -->
+  <g filter="url(#softShadow)">
+    <!-- Left Page -->
+    <path d="M124 88 C102 74, 68 74, 50 84 C45 87, 42 92, 42 98 L42 178 C42 184, 48 188, 54 185 C74 176, 102 176, 124 190 Z"
+          fill="url(#pageLeft)"/>
+    <!-- Right Page -->
+    <path d="M132 88 C154 74, 188 74, 206 84 C211 87, 214 92, 214 98 L214 178 C214 184, 208 188, 202 185 C182 176, 154 176, 132 190 Z"
+          fill="url(#pageRight)"/>
+    <!-- Subtle Book Spine Accent -->
+    <rect x="124" y="88" width="8" height="102" rx="4" fill="#1D4ED8" fill-opacity="0.26"/>
+    <!-- Minimalist Text Lines on Left Page -->
+    <path d="M63 114 C78 110, 95 111, 109 117" stroke="#93C5FD" stroke-width="6.5" stroke-linecap="round" fill="none"/>
+    <path d="M63 135 C78 131, 95 132, 109 138" stroke="#BFDBFE" stroke-width="6.5" stroke-linecap="round" fill="none"/>
+    <path d="M63 156 C74 153, 86 154, 97 157" stroke="#CBD5E1" stroke-width="6.5" stroke-linecap="round" fill="none"/>
+    <!-- Minimalist Text Lines on Right Page -->
+    <path d="M147 135 C161 132, 178 131, 193 135" stroke="#93C5FD" stroke-width="6.5" stroke-linecap="round" fill="none"/>
+    <path d="M147 156 C159 154, 173 153, 185 156" stroke="#BFDBFE" stroke-width="6.5" stroke-linecap="round" fill="none"/>
+  </g>
+
+  <!-- Modern Four-Point Sparkle (Instant Lookup & AI Accent) -->
+  <path d="M180 42 C182 58, 187 63, 203 65 C187 67, 182 72, 180 88 C178 72, 173 67, 157 65 C173 63, 178 58, 180 42 Z"
+        fill="url(#sparkGrad)"/>
+  <circle cx="152" cy="49" r="5" fill="#FEF08A" fill-opacity="0.9"/>
+</svg>

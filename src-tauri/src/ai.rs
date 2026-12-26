@@ -6,8 +6,9 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 
-use crate::config::AiConfig;
+use crate::config::{AiConfig, NetworkConfig};
 use crate::db::Database;
+use crate::net::build_http_client;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AiChunkEvent {
@@ -57,6 +58,7 @@ pub async fn stream_ai_explanation(
     app: AppHandle,
     db: Arc<Database>,
     cfg: AiConfig,
+    net: NetworkConfig,
     request_id: String,
     query: String,
     bypass_cache: bool,
@@ -94,9 +96,12 @@ pub async fn stream_ai_explanation(
         format!("{}/chat/completions", base)
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(90))
-        .build()?;
+    let client = build_http_client(
+        &net,
+        net.apply_to_ai,
+        std::time::Duration::from_secs(90),
+        None,
+    )?;
 
     let mut req = client
         .post(&endpoint)
@@ -184,7 +189,7 @@ pub async fn stream_ai_explanation(
 }
 
 /// Quick connectivity test for OpenAI-compatible API settings.
-pub async fn test_ai_connection(cfg: &AiConfig) -> Result<String> {
+pub async fn test_ai_connection(cfg: &AiConfig, net: &NetworkConfig) -> Result<String> {
     let base = cfg.base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         bail!("Base URL 不能为空");
@@ -194,9 +199,12 @@ pub async fn test_ai_connection(cfg: &AiConfig) -> Result<String> {
     } else {
         format!("{}/chat/completions", base)
     };
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()?;
+    let client = build_http_client(
+        net,
+        net.apply_to_ai,
+        std::time::Duration::from_secs(20),
+        None,
+    )?;
 
     let mut req = client
         .post(&endpoint)

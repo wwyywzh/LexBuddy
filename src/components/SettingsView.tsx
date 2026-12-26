@@ -7,6 +7,8 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Globe,
+  Palette,
   RefreshCw,
   Save,
   Sparkles,
@@ -15,17 +17,38 @@ import {
 import { api } from "../lib/tauri";
 import type {
   AppConfig,
+  ColorTheme,
+  FontSizeTier,
   RuntimeInfo,
   UpdateCheckResult,
   UpdateProgressEvent,
 } from "../types";
 
+export type SettingsSection = "general" | "network" | "ai" | "updater";
+
 interface SettingsViewProps {
   config: AppConfig;
   runtimeInfo: RuntimeInfo | null;
-  initialSection?: "general" | "ai" | "updater";
+  initialSection?: SettingsSection;
   onConfigSaved: (cfg: AppConfig) => void;
+  onPreviewAppearance: (patch: Partial<Pick<AppConfig, "theme" | "color_theme" | "font_size">>) => void;
 }
+
+const COLOR_THEMES: { id: ColorTheme; label: string; desc: string; swatch: string; surface: string }[] = [
+  { id: "cobalt", label: "晴空蓝", desc: "清爽经典", swatch: "#2563eb", surface: "#f8fafc" },
+  { id: "emerald", label: "森氧绿", desc: "清新护眼", swatch: "#059669", surface: "#f6fbf9" },
+  { id: "violet", label: "暮光紫", desc: "现代极客", swatch: "#7c3aed", surface: "#f9f8fe" },
+  { id: "amber", label: "暖纸杏", desc: "纸感阅读", swatch: "#d97706", surface: "#fbf8f2" },
+  { id: "rose", label: "绯樱红", desc: "优雅活力", swatch: "#e11d48", surface: "#fdf8f9" },
+  { id: "slate", label: "极简墨", desc: "黑白克制", swatch: "#334155", surface: "#f7f7f8" },
+];
+
+const FONT_SIZES: { id: FontSizeTier; label: string; sample: string }[] = [
+  { id: "small", label: "小", sample: "Aa 紧凑" },
+  { id: "normal", label: "正常", sample: "Aa 标准" },
+  { id: "large", label: "大", sample: "Aa 舒适" },
+  { id: "xlarge", label: "很大", sample: "Aa 醒目" },
+];
 
 const AI_PRESETS = [
   { name: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
@@ -35,17 +58,28 @@ const AI_PRESETS = [
   { name: "本地 Ollama", base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b" },
 ];
 
+const PROXY_PRESETS = [
+  { name: "Clash (7890)", url: "http://127.0.0.1:7890" },
+  { name: "Clash Verge (7897)", url: "http://127.0.0.1:7897" },
+  { name: "v2rayN SOCKS5 (10808)", url: "socks5://127.0.0.1:10808" },
+  { name: "v2rayN HTTP (10809)", url: "http://127.0.0.1:10809" },
+];
+
 export function SettingsView({
   config,
   runtimeInfo,
   initialSection = "general",
   onConfigSaved,
+  onPreviewAppearance,
 }: SettingsViewProps) {
-  const [section, setSection] = useState<"general" | "ai" | "updater">(initialSection);
+  const [section, setSection] = useState<SettingsSection>(initialSection);
   const [draft, setDraft] = useState<AppConfig>(config);
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  const [testingProxy, setTestingProxy] = useState(false);
+  const [proxyTestMsg, setProxyTestMsg] = useState<{ ok: boolean; msg: string } | null>(null);
 
   const [testingAi, setTestingAi] = useState(false);
   const [aiTestMsg, setAiTestMsg] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -81,6 +115,13 @@ export function SettingsView({
     setTimeout(() => setToast(null), 2600);
   };
 
+  const updateAppearanceDraft = (
+    patch: Partial<Pick<AppConfig, "theme" | "color_theme" | "font_size">>,
+  ) => {
+    setDraft((prev) => ({ ...prev, ...patch }));
+    onPreviewAppearance(patch);
+  };
+
   const handleSave = async () => {
     setSaving(true);
     try {
@@ -94,11 +135,24 @@ export function SettingsView({
     }
   };
 
+  const handleTestProxy = async () => {
+    setTestingProxy(true);
+    setProxyTestMsg(null);
+    try {
+      const msg = await api.testNetworkProxy(draft.network);
+      setProxyTestMsg({ ok: true, msg });
+    } catch (e) {
+      setProxyTestMsg({ ok: false, msg: String(e) });
+    } finally {
+      setTestingProxy(false);
+    }
+  };
+
   const handleTestAi = async () => {
     setTestingAi(true);
     setAiTestMsg(null);
     try {
-      const msg = await api.testAiConfig(draft.ai);
+      const msg = await api.testAiConfig(draft.ai, draft.network);
       setAiTestMsg({ ok: true, msg });
     } catch (e) {
       setAiTestMsg({ ok: false, msg: String(e) });
@@ -155,21 +209,22 @@ export function SettingsView({
     <div className="h-full flex flex-col min-h-0">
       {/* Sub-tabs */}
       <div
-        className="px-5 pt-4 pb-3 border-b flex flex-wrap items-center justify-between gap-3"
+        className="px-5 pt-4 pb-3 border-b flex flex-wrap items-center justify-between gap-2"
         style={{ borderColor: "var(--border-subtle)" }}
       >
-        <div className="flex items-center gap-1.5 text-xs">
+        <div className="flex flex-wrap items-center gap-1 text-xs">
           {(
             [
-              ["general", "常规与托盘"],
+              ["general", "外观与常规"],
+              ["network", "网络代理"],
               ["ai", "OpenAI API"],
-              ["updater", "在线升级与便携状态"],
+              ["updater", "在线升级"],
             ] as const
           ).map(([key, label]) => (
             <button
               key={key}
               onClick={() => setSection(key)}
-              className="px-3 py-1.5 rounded-lg font-medium cursor-pointer transition-colors"
+              className="px-2.5 py-1.5 rounded-lg font-medium cursor-pointer transition-colors"
               style={{
                 background: section === key ? "var(--accent-soft)" : "transparent",
                 color: section === key ? "var(--accent-text)" : "var(--text-muted)",
@@ -194,7 +249,9 @@ export function SettingsView({
       {toast && (
         <div
           className={`mx-5 mt-3 px-3 py-2 rounded-lg text-xs ${
-            toast.ok ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400" : "bg-rose-500/12 text-rose-500"
+            toast.ok
+              ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+              : "bg-rose-500/12 text-rose-500"
           }`}
         >
           {toast.msg}
@@ -204,19 +261,94 @@ export function SettingsView({
       {/* Body */}
       <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
         {section === "general" && (
-          <div className="space-y-4 max-w-xl">
+          <div className="space-y-4 max-w-2xl">
+            {/* Appearance: Color Themes + Font Size + Dark Mode */}
             <div
-              className="rounded-xl border p-4 space-y-3.5"
+              className="rounded-xl border p-4 space-y-4"
               style={{ background: "var(--bg-card)", borderColor: "var(--border-subtle)" }}
             >
-              <div className="font-semibold text-sm">外观与窗口行为</div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-sm">
+                  <Palette className="w-4 h-4" style={{ color: "var(--accent)" }} />
+                  <span>主题色彩与字体大小</span>
+                </div>
+                <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                  点击实时预览，记得保存
+                </span>
+              </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {/* Color Theme Swatches */}
+              <div className="space-y-2">
+                <div style={{ color: "var(--text-secondary)" }}>配色主题</div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {COLOR_THEMES.map((t) => {
+                    const active = (draft.color_theme || "cobalt") === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => updateAppearanceDraft({ color_theme: t.id })}
+                        className="p-2.5 rounded-xl border text-left flex items-center gap-2.5 cursor-pointer transition-all"
+                        style={{
+                          background: active ? "var(--accent-soft)" : "var(--bg-app)",
+                          borderColor: active ? "var(--accent)" : "var(--border-subtle)",
+                        }}
+                      >
+                        <span
+                          className="w-7 h-7 rounded-lg shrink-0 flex items-center justify-center border"
+                          style={{
+                            background: t.surface,
+                            borderColor: "rgba(0,0,0,0.08)",
+                          }}
+                        >
+                          <span
+                            className="w-3.5 h-3.5 rounded-full"
+                            style={{ background: t.swatch }}
+                          />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="font-semibold truncate">{t.label}</div>
+                          <div className="text-xs opacity-70 truncate">{t.desc}</div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Font Size Selector */}
+              <div className="space-y-2">
+                <div style={{ color: "var(--text-secondary)" }}>UI 与词典正文大小</div>
+                <div className="grid grid-cols-4 gap-2">
+                  {FONT_SIZES.map((f) => {
+                    const active = (draft.font_size || "normal") === f.id;
+                    return (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => updateAppearanceDraft({ font_size: f.id })}
+                        className="py-2 px-2 rounded-xl border text-center cursor-pointer transition-all"
+                        style={{
+                          background: active ? "var(--accent-soft)" : "var(--bg-app)",
+                          borderColor: active ? "var(--accent)" : "var(--border-subtle)",
+                          color: active ? "var(--accent-text)" : "var(--text-primary)",
+                        }}
+                      >
+                        <div className="font-semibold">{f.label}</div>
+                        <div className="opacity-70 mt-0.5 text-[11px]">{f.sample}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Light / Dark Mode + Default Window Mode */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                 <label className="space-y-1 block">
-                  <span style={{ color: "var(--text-secondary)" }}>主题外观</span>
+                  <span style={{ color: "var(--text-secondary)" }}>明暗模式</span>
                   <select
                     value={draft.theme}
-                    onChange={(e) => setDraft({ ...draft, theme: e.target.value })}
+                    onChange={(e) => updateAppearanceDraft({ theme: e.target.value })}
                     className={inputCls}
                     style={inputStyle}
                   >
@@ -241,6 +373,14 @@ export function SettingsView({
                   </select>
                 </label>
               </div>
+            </div>
+
+            {/* Tray & Shortcut Behavior */}
+            <div
+              className="rounded-xl border p-4 space-y-3.5"
+              style={{ background: "var(--bg-card)", borderColor: "var(--border-subtle)" }}
+            >
+              <div className="font-semibold text-sm">托盘常驻与快捷键</div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="space-y-1 block">
@@ -303,6 +443,161 @@ export function SettingsView({
           </div>
         )}
 
+        {section === "network" && (
+          <div className="space-y-4 max-w-2xl">
+            <div
+              className="rounded-xl border p-4 space-y-4"
+              style={{ background: "var(--bg-card)", borderColor: "var(--border-subtle)" }}
+            >
+              <div className="flex items-center gap-2 font-semibold text-sm">
+                <Globe className="w-4 h-4" style={{ color: "var(--accent)" }} />
+                <span>网络代理设置（HTTP / HTTPS / SOCKS5）</span>
+              </div>
+
+              <p style={{ color: "var(--text-muted)" }}>
+                统一控制 LexBuddy 的对外网络请求（OpenAI Compatible API 与 GitHub 在线升级），支持 Clash、v2rayN、sing-box 等本地代理端口。
+              </p>
+
+              {/* Mode Selector */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {(
+                  [
+                    ["system", "跟随系统代理", "自动读取 Windows 系统代理设置"],
+                    ["direct", "直连网络", "忽略系统代理，直接访问目标"],
+                    ["custom", "自定义代理", "手动指定 HTTP 或 SOCKS5 地址"],
+                  ] as const
+                ).map(([modeKey, title, desc]) => {
+                  const active = (draft.network?.proxy_mode || "system") === modeKey;
+                  return (
+                    <button
+                      key={modeKey}
+                      type="button"
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          network: { ...draft.network, proxy_mode: modeKey },
+                        })
+                      }
+                      className="p-3 rounded-xl border text-left cursor-pointer transition-all"
+                      style={{
+                        background: active ? "var(--accent-soft)" : "var(--bg-app)",
+                        borderColor: active ? "var(--accent)" : "var(--border-subtle)",
+                      }}
+                    >
+                      <div className="font-semibold">{title}</div>
+                      <div className="opacity-75 mt-0.5 text-[11px]">{desc}</div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {draft.network?.proxy_mode === "custom" && (
+                <div className="space-y-3 pt-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span style={{ color: "var(--text-muted)" }}>常用端口快捷填入：</span>
+                    {PROXY_PRESETS.map((p) => (
+                      <button
+                        key={p.name}
+                        type="button"
+                        onClick={() =>
+                          setDraft({
+                            ...draft,
+                            network: { ...draft.network, proxy_url: p.url },
+                          })
+                        }
+                        className="px-2 py-1 rounded-md cursor-pointer hover:opacity-85"
+                        style={{ background: "var(--bg-tag)", color: "var(--text-secondary)" }}
+                      >
+                        {p.name}
+                      </button>
+                    ))}
+                  </div>
+
+                  <label className="space-y-1 block">
+                    <span style={{ color: "var(--text-secondary)" }}>
+                      代理地址（支持 <code className="font-mono">http://</code>、<code className="font-mono">https://</code>、<code className="font-mono">socks5://</code>、<code className="font-mono">socks5h://</code>）
+                    </span>
+                    <input
+                      type="text"
+                      value={draft.network.proxy_url}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          network: { ...draft.network, proxy_url: e.target.value },
+                        })
+                      }
+                      placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808"
+                      className={`${inputCls} font-mono`}
+                      style={inputStyle}
+                    />
+                  </label>
+                </div>
+              )}
+
+              {/* Scope Toggles */}
+              <div className="space-y-2 pt-1">
+                <div style={{ color: "var(--text-secondary)" }}>代理生效范围</div>
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={draft.network.apply_to_ai}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        network: { ...draft.network, apply_to_ai: e.target.checked },
+                      })
+                    }
+                    className="accent-blue-600"
+                  />
+                  <span>应用于 OpenAI Compatible API 请求（若使用本地 Ollama 可关闭此项）</span>
+                </label>
+
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={draft.network.apply_to_updater}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        network: { ...draft.network, apply_to_updater: e.target.checked },
+                      })
+                    }
+                    className="accent-blue-600"
+                  />
+                  <span>应用于 GitHub 在线更新检查与便携程序下载</span>
+                </label>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <span style={{ color: "var(--text-muted)" }}>
+                  测试目标：<code className="font-mono">https://api.github.com/zen</code>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleTestProxy}
+                  disabled={testingProxy}
+                  className="px-3 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+                >
+                  {testingProxy ? "测试连通性..." : "测试代理连通性"}
+                </button>
+              </div>
+
+              {proxyTestMsg && (
+                <div
+                  className={`px-3 py-2 rounded-lg text-xs ${
+                    proxyTestMsg.ok
+                      ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                      : "bg-rose-500/12 text-rose-500"
+                  }`}
+                >
+                  {proxyTestMsg.msg}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {section === "ai" && (
           <div className="space-y-4 max-w-2xl">
             <div
@@ -311,7 +606,7 @@ export function SettingsView({
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 font-semibold text-sm">
-                  <Sparkles className="w-4 h-4 text-blue-500" />
+                  <Sparkles className="w-4 h-4" style={{ color: "var(--accent)" }} />
                   <span>OpenAI Compatible API 配置</span>
                 </div>
                 <label className="inline-flex items-center gap-2 cursor-pointer text-xs">
@@ -532,7 +827,7 @@ export function SettingsView({
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-sm">运行环境与便携目录</span>
                   <span
-                    className="px-2 py-0.5 rounded-full text-[11px] font-medium"
+                    className="px-2 py-0.5 rounded-full text-xs font-medium"
                     style={{
                       background: runtimeInfo.is_portable
                         ? "rgba(16, 185, 129, 0.14)"
@@ -543,7 +838,7 @@ export function SettingsView({
                     {runtimeInfo.is_portable ? "便携模式（同目录 data/）" : "标准系统目录模式"}
                   </span>
                 </div>
-                <div className="grid grid-cols-1 gap-1 font-mono text-[11px] select-text" style={{ color: "var(--text-muted)" }}>
+                <div className="grid grid-cols-1 gap-1 font-mono text-xs select-text" style={{ color: "var(--text-muted)" }}>
                   <div>当前版本：v{runtimeInfo.version} ({runtimeInfo.platform})</div>
                   <div className="truncate">程序路径：{runtimeInfo.exe_path}</div>
                   <div className="truncate">数据目录：{runtimeInfo.data_dir}</div>
@@ -593,7 +888,7 @@ export function SettingsView({
                 </label>
 
                 <label className="space-y-1 block">
-                  <span style={{ color: "var(--text-secondary)" }}>下载镜像前缀（可选，国内加速）</span>
+                  <span style={{ color: "var(--text-secondary)" }}>下载镜像前缀（可选，也可在「网络代理」配代理）</span>
                   <input
                     type="text"
                     value={draft.updater.proxy_prefix}
@@ -663,7 +958,7 @@ export function SettingsView({
 
                   {updateInfo.release_notes && (
                     <pre
-                      className="whitespace-pre-wrap text-[11px] leading-relaxed p-2.5 rounded-lg max-h-36 overflow-y-auto select-text"
+                      className="whitespace-pre-wrap text-xs leading-relaxed p-2.5 rounded-lg max-h-36 overflow-y-auto select-text"
                       style={{
                         background: "var(--bg-card)",
                         color: "var(--text-secondary)",
@@ -675,7 +970,7 @@ export function SettingsView({
 
                   {updateProgress && installingUpdate && (
                     <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-[11px]">
+                      <div className="flex items-center justify-between text-xs">
                         <span>{updateProgress.message}</span>
                         {updateProgress.total ? (
                           <span className="font-mono">
@@ -685,8 +980,9 @@ export function SettingsView({
                       </div>
                       <div className="h-1.5 rounded-full overflow-hidden bg-black/10 dark:bg-white/10">
                         <div
-                          className="h-full bg-blue-500 transition-all"
+                          className="h-full transition-all"
                           style={{
+                            background: "var(--accent)",
                             width: updateProgress.total
                               ? `${Math.min(100, (updateProgress.downloaded / updateProgress.total) * 100)}%`
                               : "45%",

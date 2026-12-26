@@ -8,7 +8,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter};
 
-use crate::config::UpdaterConfig;
+use crate::config::{NetworkConfig, UpdaterConfig};
+use crate::net::build_http_client;
 use crate::paths::AppPaths;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -61,17 +62,23 @@ fn apply_proxy(url: &str, proxy_prefix: &str) -> String {
     }
 }
 
-pub async fn check_for_updates(cfg: &UpdaterConfig, paths: &AppPaths) -> Result<UpdateCheckResult> {
+pub async fn check_for_updates(
+    cfg: &UpdaterConfig,
+    net: &NetworkConfig,
+    paths: &AppPaths,
+) -> Result<UpdateCheckResult> {
     let repo = cfg.repo.trim();
     if repo.is_empty() {
         bail!("未配置更新仓库地址");
     }
 
     let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
-    let client = reqwest::Client::builder()
-        .user_agent(format!("LexBuddy/{}", CURRENT_VERSION))
-        .timeout(std::time::Duration::from_secs(20))
-        .build()?;
+    let client = build_http_client(
+        net,
+        net.apply_to_updater,
+        std::time::Duration::from_secs(20),
+        Some(format!("LexBuddy/{}", CURRENT_VERSION)),
+    )?;
 
     let resp = client.get(&api_url).send().await?;
     if resp.status().as_u16() == 404 {
@@ -133,6 +140,7 @@ pub async fn check_for_updates(cfg: &UpdaterConfig, paths: &AppPaths) -> Result<
 pub async fn download_and_install_portable_update(
     app: AppHandle,
     cfg: &UpdaterConfig,
+    net: &NetworkConfig,
     paths: &AppPaths,
     download_url: &str,
     checksums_url: Option<&str>,
@@ -145,10 +153,12 @@ pub async fn download_and_install_portable_update(
         bail!("当前程序所在目录无写入权限，请前往 GitHub Releases 页面下载安装包升级。");
     }
 
-    let client = reqwest::Client::builder()
-        .user_agent(format!("LexBuddy/{}", CURRENT_VERSION))
-        .timeout(std::time::Duration::from_secs(300))
-        .build()?;
+    let client = build_http_client(
+        net,
+        net.apply_to_updater,
+        std::time::Duration::from_secs(300),
+        Some(format!("LexBuddy/{}", CURRENT_VERSION)),
+    )?;
 
     let emit_progress = |stage: &str, downloaded: u64, total: Option<u64>, msg: &str| {
         let _ = app.emit(

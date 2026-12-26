@@ -175,7 +175,7 @@ export function AiCard({
       </div>
 
       {!collapsed && (
-        <div className="px-3.5 py-3 text-[13px] select-text">
+        <div className="px-3.5 py-3 text-sm select-text">
           {!hasConfig ? (
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs" style={{ color: "var(--text-muted)" }}>
               <span>尚未配置 OpenAI Compatible API（支持 OpenAI / DeepSeek / 硅基流动 / Ollama）。</span>
@@ -210,18 +210,18 @@ export function AiCard({
             </div>
           ) : loading && !content ? (
             <div className="flex items-center gap-2 text-xs py-1" style={{ color: "var(--text-muted)" }}>
-              <span className="w-3.5 h-3.5 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
+              <span className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" style={{ color: "var(--accent)" }} />
               <span>正在流式生成「{query}」的语境解析...</span>
             </div>
           ) : content ? (
             <div className="space-y-1">
               <div
-                className="text-[13px]"
+                className="text-sm"
                 style={{ color: "var(--text-primary)" }}
                 dangerouslySetInnerHTML={{ __html: renderedHtml }}
               />
               {loading && (
-                <span className="inline-block w-1.5 h-3.5 bg-blue-500 animate-pulse align-middle ml-0.5" />
+                <span className="inline-block w-1.5 h-3.5 animate-pulse align-middle ml-0.5" style={{ background: "var(--accent)" }} />
               )}
             </div>
           ) : (

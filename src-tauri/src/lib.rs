@@ -3,6 +3,7 @@ pub mod autostart;
 pub mod config;
 pub mod db;
 pub mod mdx;
+pub mod net;
 pub mod paths;
 pub mod updater;
 
@@ -20,7 +21,7 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-use crate::config::{AiConfig, AppConfig};
+use crate::config::{AiConfig, AppConfig, NetworkConfig};
 use crate::db::{Database, DefinitionResult, DictionaryInfo, HistoryItem, SuggestionItem, VocabItem};
 use crate::paths::AppPaths;
 use crate::updater::{UpdateCheckResult, CURRENT_VERSION};
@@ -337,7 +338,10 @@ fn ask_ai_stream(
     query: String,
     bypass_cache: Option<bool>,
 ) -> Result<(), String> {
-    let cfg = state.config.lock().unwrap().ai.clone();
+    let (cfg, net_cfg) = {
+        let guard = state.config.lock().unwrap();
+        (guard.ai.clone(), guard.network.clone())
+    };
     let db = state.db.clone();
     let bypass = bypass_cache.unwrap_or(false);
 
@@ -346,6 +350,7 @@ fn ask_ai_stream(
             app.clone(),
             db,
             cfg,
+            net_cfg,
             request_id.clone(),
             query,
             bypass,
@@ -365,8 +370,20 @@ fn ask_ai_stream(
 }
 
 #[tauri::command]
-async fn test_ai_config(ai_config: AiConfig) -> Result<String, String> {
-    ai::test_ai_connection(&ai_config)
+async fn test_ai_config(
+    state: State<'_, AppState>,
+    ai_config: AiConfig,
+    network_config: Option<NetworkConfig>,
+) -> Result<String, String> {
+    let net_cfg = network_config.unwrap_or_else(|| state.config.lock().unwrap().network.clone());
+    ai::test_ai_connection(&ai_config, &net_cfg)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn test_network_proxy(network_config: NetworkConfig) -> Result<String, String> {
+    net::test_proxy_connection(&network_config)
         .await
         .map_err(|e| e.to_string())
 }
@@ -378,9 +395,12 @@ fn clear_ai_cache(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 async fn check_update(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
-    let cfg = state.config.lock().unwrap().updater.clone();
+    let (cfg, net_cfg) = {
+        let guard = state.config.lock().unwrap();
+        (guard.updater.clone(), guard.network.clone())
+    };
     let paths = state.paths.clone();
-    updater::check_for_updates(&cfg, &paths)
+    updater::check_for_updates(&cfg, &net_cfg, &paths)
         .await
         .map_err(|e| e.to_string())
 }
@@ -393,11 +413,15 @@ async fn install_portable_update(
     checksums_url: Option<String>,
     asset_name: Option<String>,
 ) -> Result<(), String> {
-    let cfg = state.config.lock().unwrap().updater.clone();
+    let (cfg, net_cfg) = {
+        let guard = state.config.lock().unwrap();
+        (guard.updater.clone(), guard.network.clone())
+    };
     let paths = state.paths.clone();
     updater::download_and_install_portable_update(
         app,
         &cfg,
+        &net_cfg,
         &paths,
         &download_url,
         checksums_url.as_deref(),
@@ -590,6 +614,7 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
             list_vocab,
             ask_ai_stream,
             test_ai_config,
+            test_network_proxy,
             clear_ai_cache,
             check_update,
             install_portable_update,
