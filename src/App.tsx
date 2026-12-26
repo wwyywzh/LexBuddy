@@ -76,6 +76,8 @@ export default function App() {
   const [aiFromCache, setAiFromCache] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const activeAiReqRef = useRef<string>("");
+  const suggestSeqRef = useRef<number>(0);
+  const lookupSeqRef = useRef<number>(0);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -83,6 +85,10 @@ export default function App() {
   const activeThemePref = appearancePreview.theme ?? config?.theme ?? "system";
   const activePalette = appearancePreview.color_theme ?? config?.color_theme ?? "cobalt";
   const activeFontSize = appearancePreview.font_size ?? config?.font_size ?? "normal";
+
+  const resetAppearancePreview = useCallback(() => {
+    setAppearancePreview({});
+  }, []);
 
   const refreshData = useCallback(async () => {
     const [dicts, hist, voc] = await Promise.all([
@@ -110,13 +116,32 @@ export default function App() {
     return () => media.removeEventListener("change", apply);
   }, [activeThemePref, activePalette, activeFontSize]);
 
-  // Initial load + silent update check
+  // Initial load + consume one-shot PendingOpen target + silent update check
   useEffect(() => {
     (async () => {
-      const [cfg, rt] = await Promise.all([api.getConfig(), api.getRuntimeInfo()]);
+      const [cfg, rt, pending] = await Promise.all([
+        api.getConfig(),
+        api.getRuntimeInfo(),
+        api.takePendingOpen(),
+      ]);
       setConfig(cfg);
       setRuntimeInfo(rt);
-      setMode(cfg.default_window_mode === "workspace" ? "workspace" : "mini");
+      const targetMode =
+        pending?.mode === "workspace" || pending?.mode === "mini"
+          ? pending.mode
+          : cfg.default_window_mode === "workspace"
+            ? "workspace"
+            : "mini";
+      setMode(targetMode);
+      if (
+        pending?.settings_section === "updater" ||
+        pending?.settings_section === "ai" ||
+        pending?.settings_section === "network" ||
+        pending?.settings_section === "general"
+      ) {
+        setNav("settings");
+        setSettingsSection(pending.settings_section);
+      }
       await refreshData();
 
       if (cfg.updater.auto_check) {
@@ -130,9 +155,15 @@ export default function App() {
     })();
   }, [refreshData]);
 
-  // Listen to backend Tauri events (focus search, tray mode switch, AI stream)
+  // Listen to backend Tauri events (focus search, tray mode switch, dict scan, AI stream)
   useEffect(() => {
     const unlisteners: Promise<() => void>[] = [];
+
+    unlisteners.push(
+      listen("dicts://changed", () => {
+        refreshData().catch(() => {});
+      }),
+    );
 
     unlisteners.push(
       listen("app://focus-search", () => {
@@ -155,7 +186,12 @@ export default function App() {
       listen<string>("app://open-settings", (e) => {
         setMode("workspace");
         setNav("settings");
-        if (e.payload === "updater" || e.payload === "ai" || e.payload === "general") {
+        if (
+          e.payload === "updater" ||
+          e.payload === "ai" ||
+          e.payload === "network" ||
+          e.payload === "general"
+        ) {
           setSettingsSection(e.payload);
         }
       }),
@@ -188,14 +224,26 @@ export default function App() {
     return () => {
       unlisteners.forEach((p) => p.then((fn) => fn()));
     };
-  }, []);
+  }, [refreshData]);
 
   // Global keyboard shortcuts inside the app window
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        // Never hijack Escape while IME composition is active
+        if (e.isComposing || e.keyCode === 229) return;
+        const active = document.activeElement;
+        const tag = active?.tagName?.toUpperCase();
+        // Let form controls in settings/sub-views handle Escape naturally
+        if (tag === "SELECT" || tag === "TEXTAREA" || (tag === "INPUT" && nav !== "lookup")) {
+          return;
+        }
         e.preventDefault();
-        api.hideToTray();
+        if (nav !== "lookup") {
+          setNav("lookup");
+        } else {
+          api.hideToTray();
+        }
       } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "l" || e.key.toLowerCase() === "k")) {
         e.preventDefault();
         setNav("lookup");
@@ -207,11 +255,12 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [nav]);
 
-  // Live prefix suggestions (debounced 80ms)
+  // Live prefix suggestions (debounced 80ms) with race-condition protection
   useEffect(() => {
     const q = query.trim();
+    const seq = ++suggestSeqRef.current;
     if (!q || looksLikeSentence(q)) {
       setSuggestions([]);
       setSelectedSuggestIdx(0);
@@ -221,6 +270,7 @@ export default function App() {
       api
         .suggestWords(q, 24)
         .then((list) => {
+          if (seq !== suggestSeqRef.current) return;
           setSuggestions(list);
           setSelectedSuggestIdx(0);
         })
@@ -240,6 +290,7 @@ export default function App() {
       setAiFromCache(false);
       setAiLoading(true);
       api.askAiStream(reqId, cleaned, bypassCache).catch((err) => {
+        if (activeAiReqRef.current !== reqId) return;
         setAiError(String(err));
         setAiLoading(false);
       });
@@ -251,13 +302,15 @@ export default function App() {
     async (rawWord: string) => {
       const cleaned = rawWord.trim();
       if (!cleaned) return;
+      const seq = ++lookupSeqRef.current;
       setQuery(cleaned);
       setActiveQuery(cleaned);
       setNav("lookup");
       setLookingUp(true);
 
-      // Reset AI card state for new query
+      // Reset & cancel any in-flight AI stream for previous query
       activeAiReqRef.current = "";
+      api.cancelAiStream().catch(() => {});
       setAiContent("");
       setAiError(null);
       setAiFromCache(false);
@@ -265,8 +318,10 @@ export default function App() {
 
       try {
         const defs = await api.lookupWord(cleaned);
+        if (seq !== lookupSeqRef.current) return;
         setDefinitions(defs);
         const hist = await api.getHistory(50);
+        if (seq !== lookupSeqRef.current) return;
         setHistory(hist);
 
         // Decide whether to auto-trigger AI according to user's trigger_mode
@@ -278,7 +333,9 @@ export default function App() {
           }
         }
       } finally {
-        setLookingUp(false);
+        if (seq === lookupSeqRef.current) {
+          setLookingUp(false);
+        }
       }
     },
     [config, triggerAi],
@@ -532,10 +589,12 @@ export default function App() {
               onConfigSaved={(saved) => {
                 setConfig(saved);
                 setAppearancePreview({});
+                api.getRuntimeInfo().then(setRuntimeInfo).catch(() => {});
               }}
               onPreviewAppearance={(patch) =>
                 setAppearancePreview((prev) => ({ ...prev, ...patch }))
               }
+              onResetPreview={resetAppearancePreview}
             />
           </div>
         ) : (
@@ -682,10 +741,15 @@ export default function App() {
                     {query && (
                       <button
                         onClick={() => {
+                          lookupSeqRef.current += 1;
+                          activeAiReqRef.current = "";
+                          api.cancelAiStream().catch(() => {});
                           setQuery("");
                           setActiveQuery("");
                           setDefinitions([]);
                           setAiContent("");
+                          setAiError(null);
+                          setAiLoading(false);
                           searchInputRef.current?.focus();
                         }}
                         className="p-1 rounded cursor-pointer"

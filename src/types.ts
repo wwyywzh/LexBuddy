@@ -40,6 +40,11 @@ export interface AppConfig {
   updater: UpdaterConfig;
 }
 
+export interface PendingOpen {
+  mode: "mini" | "workspace" | string | null;
+  settings_section: "general" | "network" | "ai" | "updater" | string | null;
+}
+
 export interface RuntimeInfo {
   version: string;
   is_portable: boolean;
@@ -47,6 +52,7 @@ export interface RuntimeInfo {
   local_dicts_dir: string;
   exe_path: string;
   platform: string;
+  hotkey_error?: string | null;
 }
 
 export interface DictionaryInfo {

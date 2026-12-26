@@ -45,10 +45,13 @@ export function MdxSandbox({
     () => `mdx-${dictId}-${Math.random().toString(36).slice(2, 8)}`,
     [dictId, html, fontSize, colorTheme, isDark],
   );
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
     const handler = (event: MessageEvent) => {
+      // Strictly accept messages only from this exact sandboxed iframe instance
+      if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return;
       const data = event.data;
       if (!data || data.frameId !== frameId) return;
       if (data.type === "resize" && typeof data.height === "number") {
@@ -56,6 +59,14 @@ export function MdxSandbox({
       } else if (data.type === "entry" && typeof data.word === "string") {
         onJumpWord(data.word);
       } else if (data.type === "sound" && typeof data.url === "string") {
+        // Only allow audio served from LexBuddy's local mdd protocol
+        const lower = data.url.toLowerCase();
+        if (
+          !lower.startsWith("http://mdd.localhost/") &&
+          !lower.startsWith("mdd://localhost/")
+        ) {
+          return;
+        }
         try {
           if (audioRef.current) {
             audioRef.current.pause();
@@ -82,6 +93,7 @@ export function MdxSandbox({
       : colorTheme === "amber"
         ? "#292118"
         : "#0f172a";
+    const sepColor = isDark ? "rgba(255,255,255,0.12)" : "rgba(15,23,42,0.12)";
 
     const darkCss = isDark
       ? `
@@ -115,6 +127,11 @@ export function MdxSandbox({
     line-height: 1.65;
     overflow: hidden;
     word-break: break-word;
+  }
+  hr.lex-entry-sep {
+    border: 0;
+    border-top: 1px dashed ${sepColor};
+    margin: 12px 0;
   }
   a[data-lex-sound] {
     display: inline-flex;
@@ -181,9 +198,10 @@ export function MdxSandbox({
 
   return (
     <iframe
+      ref={iframeRef}
       title={`mdx-dict-${dictId}`}
       srcDoc={srcDoc}
-      sandbox="allow-scripts allow-same-origin"
+      sandbox="allow-scripts"
       className="w-full border-0 block bg-transparent"
       style={{ height: `${height}px` }}
     />

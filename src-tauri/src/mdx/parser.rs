@@ -1,14 +1,23 @@
 use anyhow::{bail, Context, Result};
 use encoding_rs::{Encoding, GBK, UTF_16LE, UTF_8};
 use flate2::read::ZlibDecoder;
+use percent_encoding::percent_decode_str;
 use regex::Regex;
 use ripemd::{Digest, Ripemd128};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::LazyLock;
 
 use crate::mdx::lzo::decompress_lzo1x;
+
+static RE_SOUND: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)href\s*=\s*["']sound://([^"']+)["']"#).unwrap());
+static RE_ENTRY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)href\s*=\s*["']entry://([^"'#]+)(?:#[^"']*)?["']"#).unwrap());
+static RE_ASSET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\b(src|href)\s*=\s*["']([^"']+)["']"#).unwrap());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordBlockMeta {
@@ -125,18 +134,53 @@ fn decode_text(bytes: &[u8], encoding_name: &str) -> String {
     }
 }
 
+fn escape_html_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
-    let pattern = format!(r#"(?i)\b{}\s*=\s*"([^"]*)""#, regex::escape(attr));
-    let re = Regex::new(&pattern).ok()?;
-    let cap = re.captures(xml)?;
-    let raw = cap.get(1)?.as_str();
-    Some(
-        raw.replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&amp;", "&"),
-    )
+    let xml_bytes = xml.as_bytes();
+    let attr_lower = attr.to_ascii_lowercase();
+    let attr_bytes = attr_lower.as_bytes();
+    let mut i = 0usize;
+    while i + attr_bytes.len() < xml_bytes.len() {
+        let prev_ok = i == 0 || {
+            let c = xml_bytes[i - 1];
+            c.is_ascii_whitespace() || c == b'<'
+        };
+        if prev_ok
+            && xml_bytes[i..i + attr_bytes.len()].eq_ignore_ascii_case(attr_bytes)
+        {
+            let mut j = i + attr_bytes.len();
+            while j < xml_bytes.len() && xml_bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < xml_bytes.len() && xml_bytes[j] == b'=' {
+                j += 1;
+                while j < xml_bytes.len() && xml_bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < xml_bytes.len() && xml_bytes[j] == b'"' {
+                    let start = j + 1;
+                    if let Some(rel_end) = xml[start..].find('"') {
+                        let raw = &xml[start..start + rel_end];
+                        return Some(
+                            raw.replace("&quot;", "\"")
+                                .replace("&apos;", "'")
+                                .replace("&lt;", "<")
+                                .replace("&gt;", ">")
+                                .replace("&amp;", "&"),
+                        );
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Parse an `.mdx` or `.mdd` file completely into its keyword index and record block table.
@@ -472,22 +516,27 @@ pub fn rewrite_mdx_html(raw_html: &str, dict_id: i64) -> String {
     let base = mdd_protocol_base(dict_id);
 
     // 1. Rewrite sound:// links -> clickable data-lex-sound attribute
-    let re_sound = Regex::new(r#"(?i)href\s*=\s*["']sound://([^"']+)["']"#).unwrap();
-    let html = re_sound.replace_all(raw_html, |caps: &regex::Captures| {
+    let html = RE_SOUND.replace_all(raw_html, |caps: &regex::Captures| {
         let clean = caps[1].trim_start_matches('/').replace('\\', "/");
-        format!(r#"href="javascript:void(0)" data-lex-sound="{}{}""#, base, clean)
+        format!(
+            r#"href="javascript:void(0)" data-lex-sound="{}{}""#,
+            base,
+            escape_html_attr(&clean)
+        )
     });
 
-    // 2. Rewrite entry:// links -> clickable data-lex-entry attribute
-    let re_entry = Regex::new(r#"(?i)href\s*=\s*["']entry://([^"'#]+)(?:#[^"']*)?["']"#).unwrap();
-    let html = re_entry.replace_all(&html, |caps: &regex::Captures| {
-        let word = caps[1].trim();
-        format!(r#"href="javascript:void(0)" data-lex-entry="{}""#, word)
+    // 2. Rewrite entry:// links -> clickable data-lex-entry attribute (percent-decoded & escaped)
+    let html = RE_ENTRY.replace_all(&html, |caps: &regex::Captures| {
+        let decoded = percent_decode_str(caps[1].trim()).decode_utf8_lossy();
+        let word = decoded.trim();
+        format!(
+            r#"href="javascript:void(0)" data-lex-entry="{}""#,
+            escape_html_attr(word)
+        )
     });
 
     // 3. Rewrite relative src="..." / href="..." (excluding http/https/data/javascript/mdd/#)
-    let re_asset = Regex::new(r#"(?i)\b(src|href)\s*=\s*["']([^"']+)["']"#).unwrap();
-    let html = re_asset.replace_all(&html, |caps: &regex::Captures| {
+    let html = RE_ASSET.replace_all(&html, |caps: &regex::Captures| {
         let attr = &caps[1];
         let val = caps[2].trim();
         let lower = val.to_ascii_lowercase();
@@ -506,7 +555,7 @@ pub fn rewrite_mdx_html(raw_html: &str, dict_id: i64) -> String {
             .unwrap_or(val)
             .trim_start_matches('/')
             .replace('\\', "/");
-        format!(r#"{}="{}{}""#, attr, base, cleaned)
+        format!(r#"{}="{}{}""#, attr, base, escape_html_attr(&cleaned))
     });
 
     html.into_owned()
@@ -675,5 +724,18 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn test_entry_rewrite_and_xml_attr() {
+        let html = r#"<a href='entry://look%20up#top'>look up</a> <a href='entry://a%22b'>q</a>"#;
+        let rewritten = rewrite_mdx_html(html, 7);
+        assert!(rewritten.contains(r#"data-lex-entry="look up""#));
+        assert!(rewritten.contains(r#"data-lex-entry="a&quot;b""#));
+
+        let xml = r#"<Dictionary generatedbyengineversion="2.0" Title="Oxford &amp; Co" Encoding="UTF-8" />"#;
+        assert_eq!(extract_xml_attr(xml, "GeneratedByEngineVersion").as_deref(), Some("2.0"));
+        assert_eq!(extract_xml_attr(xml, "Title").as_deref(), Some("Oxford & Co"));
+        assert_eq!(extract_xml_attr(xml, "Missing"), None);
     }
 }

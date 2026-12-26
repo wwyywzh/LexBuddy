@@ -62,6 +62,7 @@ pub async fn stream_ai_explanation(
     request_id: String,
     query: String,
     bypass_cache: bool,
+    mut cancel_rx: tokio::sync::watch::Receiver<String>,
 ) -> Result<()> {
     let trimmed = query.trim().to_string();
     if trimmed.is_empty() {
@@ -71,6 +72,9 @@ pub async fn stream_ai_explanation(
     let cache_key = make_ai_cache_key(&trimmed, &cfg.model, &cfg.system_prompt);
     if cfg.cache_enabled && !bypass_cache {
         if let Some(cached) = db.get_ai_cache(&cache_key) {
+            if *cancel_rx.borrow() != request_id {
+                return Ok(());
+            }
             let _ = app.emit(
                 "ai://done",
                 AiDoneEvent {
@@ -120,7 +124,10 @@ pub async fn stream_ai_explanation(
         req = req.bearer_auth(cfg.api_key.trim());
     }
 
-    let resp = req.send().await?;
+    let resp = tokio::select! {
+        res = req.send() => res?,
+        _ = wait_until_cancelled(&mut cancel_rx, &request_id) => return Ok(()),
+    };
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -129,47 +136,42 @@ pub async fn stream_ai_explanation(
     }
 
     let mut stream = resp.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer: Vec<u8> = Vec::new();
     let mut full_text = String::new();
+    let mut cancelled = false;
 
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-        while let Some(line_end) = buffer.find('\n') {
-            let line = buffer[..line_end].trim().to_string();
-            buffer.drain(..=line_end);
-
-            if line.is_empty() || line.starts_with(':') {
-                continue;
+    'stream: loop {
+        let next_item = tokio::select! {
+            item = stream.next() => item,
+            _ = wait_until_cancelled(&mut cancel_rx, &request_id) => {
+                cancelled = true;
+                break 'stream;
             }
-            if let Some(data) = line.strip_prefix("data:") {
-                let data = data.trim();
-                if data == "[DONE]" {
-                    break;
-                }
-                if let Ok(parsed) = serde_json::from_str::<SsePayload>(data) {
-                    if let Some(choices) = parsed.choices {
-                        if let Some(delta) = choices
-                            .first()
-                            .and_then(|c| c.delta.as_ref())
-                            .and_then(|d| d.content.as_ref())
-                        {
-                            if !delta.is_empty() {
-                                full_text.push_str(delta);
-                                let _ = app.emit(
-                                    "ai://chunk",
-                                    AiChunkEvent {
-                                        request_id: request_id.clone(),
-                                        delta: delta.clone(),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
+        };
+
+        let Some(chunk_res) = next_item else {
+            break 'stream;
+        };
+        let chunk = chunk_res?;
+        buffer.extend_from_slice(&chunk);
+
+        while let Some(line_end) = buffer.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = buffer.drain(..=line_end).collect();
+            let line_cow = String::from_utf8_lossy(&line_bytes);
+            if process_sse_line(&app, &request_id, line_cow.trim(), &mut full_text) {
+                break 'stream;
             }
         }
+    }
+
+    if cancelled {
+        return Ok(());
+    }
+
+    // Flush any trailing SSE line without a terminating newline
+    if !buffer.is_empty() {
+        let line_cow = String::from_utf8_lossy(&buffer);
+        let _ = process_sse_line(&app, &request_id, line_cow.trim(), &mut full_text);
     }
 
     if cfg.cache_enabled && !full_text.trim().is_empty() {
@@ -188,11 +190,62 @@ pub async fn stream_ai_explanation(
     Ok(())
 }
 
+async fn wait_until_cancelled(rx: &mut tokio::sync::watch::Receiver<String>, request_id: &str) {
+    loop {
+        if *rx.borrow() != request_id {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Process a single trimmed SSE line. Returns `true` when `[DONE]` is received.
+fn process_sse_line(app: &AppHandle, request_id: &str, line: &str, full_text: &mut String) -> bool {
+    if line.is_empty() || line.starts_with(':') {
+        return false;
+    }
+    if let Some(data) = line.strip_prefix("data:") {
+        let data = data.trim();
+        if data == "[DONE]" {
+            return true;
+        }
+        if let Some(delta) = parse_sse_delta(data) {
+            if !delta.is_empty() {
+                full_text.push_str(&delta);
+                let _ = app.emit(
+                    "ai://chunk",
+                    AiChunkEvent {
+                        request_id: request_id.to_string(),
+                        delta,
+                    },
+                );
+            }
+        }
+    }
+    false
+}
+
+fn parse_sse_delta(data: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<SsePayload>(data).ok()?;
+    parsed
+        .choices?
+        .into_iter()
+        .next()?
+        .delta?
+        .content
+}
+
 /// Quick connectivity test for OpenAI-compatible API settings.
 pub async fn test_ai_connection(cfg: &AiConfig, net: &NetworkConfig) -> Result<String> {
     let base = cfg.base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         bail!("Base URL 不能为空");
+    }
+    let model = cfg.model.trim();
+    if model.is_empty() {
+        bail!("模型名称（Model）不能为空");
     }
     let endpoint = if base.ends_with("/chat/completions") {
         base.to_string()
@@ -206,12 +259,12 @@ pub async fn test_ai_connection(cfg: &AiConfig, net: &NetworkConfig) -> Result<S
         None,
     )?;
 
+    // Omit max_tokens for compatibility with OpenAI reasoning models (o1/o3/gpt-5).
     let mut req = client
         .post(&endpoint)
         .header("Content-Type", "application/json")
         .json(&json!({
-            "model": cfg.model.trim(),
-            "max_tokens": 16,
+            "model": model,
             "messages": [
                 { "role": "user", "content": "Reply with OK only." }
             ]
@@ -227,5 +280,27 @@ pub async fn test_ai_connection(cfg: &AiConfig, net: &NetworkConfig) -> Result<S
         let preview: String = body.chars().take(200).collect();
         bail!("连接失败 ({}): {}", status.as_u16(), preview);
     }
-    Ok(format!("连接成功 ({} · {})", status.as_u16(), cfg.model.trim()))
+    Ok(format!("连接成功 ({} · {})", status.as_u16(), model))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sse_utf8_byte_buffer_split() {
+        // Simulate a 3-byte UTF-8 Chinese character ("词") split across two TCP chunks
+        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"词典\"}}]}\n";
+        let bytes = payload.as_bytes();
+        let split_at = payload.find("词").unwrap() + 1;
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(&bytes[..split_at]);
+        assert!(buf.iter().position(|&b| b == b'\n').is_none());
+        buf.extend_from_slice(&bytes[split_at..]);
+        let end = buf.iter().position(|&b| b == b'\n').unwrap();
+        let line: Vec<u8> = buf.drain(..=end).collect();
+        let text = String::from_utf8(line).unwrap();
+        let data = text.trim().strip_prefix("data:").unwrap().trim();
+        assert_eq!(parse_sse_delta(data).as_deref(), Some("词典"));
+    }
 }

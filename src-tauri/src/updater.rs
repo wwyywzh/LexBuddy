@@ -132,19 +132,18 @@ pub async fn check_for_updates(
 }
 
 /// Perform portable in-place self-update on Windows:
-/// 1. Download new `.exe` to `LexBuddy.exe.new`
-/// 2. Verify SHA-256 against `SHA256SUMS.txt` (if published)
-/// 3. Rename running `LexBuddy.exe` -> `LexBuddy.exe.old` (permitted on Windows!)
-/// 4. Rename `LexBuddy.exe.new` -> `LexBuddy.exe`
-/// 5. Spawn the updated executable and exit current process.
+/// 1. Re-fetch official release metadata from the configured GitHub repository
+///    (never trust URLs supplied by the frontend WebView)
+/// 2. Fetch `SHA256SUMS.txt` and require a matching entry for the portable `.exe`
+/// 3. Download new `.exe` to `LexBuddy.exe.new` and verify SHA-256
+/// 4. Rename running `LexBuddy.exe` -> `LexBuddy.exe.old` (permitted on Windows!)
+/// 5. Rename `LexBuddy.exe.new` -> `LexBuddy.exe`
+/// 6. Spawn the updated executable and exit current process.
 pub async fn download_and_install_portable_update(
     app: AppHandle,
     cfg: &UpdaterConfig,
     net: &NetworkConfig,
     paths: &AppPaths,
-    download_url: &str,
-    checksums_url: Option<&str>,
-    asset_name: Option<&str>,
 ) -> Result<()> {
     if !cfg!(windows) {
         bail!("当前平台不支持便携单文件原地替换，请前往 GitHub Releases 页面下载更新。");
@@ -152,13 +151,6 @@ pub async fn download_and_install_portable_update(
     if !paths.is_portable {
         bail!("当前程序所在目录无写入权限，请前往 GitHub Releases 页面下载安装包升级。");
     }
-
-    let client = build_http_client(
-        net,
-        net.apply_to_updater,
-        std::time::Duration::from_secs(300),
-        Some(format!("LexBuddy/{}", CURRENT_VERSION)),
-    )?;
 
     let emit_progress = |stage: &str, downloaded: u64, total: Option<u64>, msg: &str| {
         let _ = app.emit(
@@ -172,26 +164,55 @@ pub async fn download_and_install_portable_update(
         );
     };
 
-    // Optional SHA-256 lookup
-    let mut expected_sha256: Option<String> = None;
-    if let (Some(cs_url), Some(target_name)) = (checksums_url, asset_name) {
-        emit_progress("checksum", 0, None, "正在获取 SHA-256 校验清单...");
-        let proxied_cs = apply_proxy(cs_url, &cfg.proxy_prefix);
-        if let Ok(resp) = client.get(&proxied_cs).send().await {
-            if resp.status().is_success() {
-                if let Ok(text) = resp.text().await {
-                    expected_sha256 = parse_sha256_for_asset(&text, target_name);
-                }
-            }
-        }
+    emit_progress("checking", 0, None, "正在验证官方最新版本信息...");
+    let info = check_for_updates(cfg, net, paths).await?;
+    if !info.has_update {
+        bail!("当前已是最新版本 v{}", info.current_version);
     }
+
+    let download_url = info
+        .portable_download_url
+        .context("最新 Release 中未找到便携单文件 .exe")?;
+    let checksums_url = info
+        .checksums_url
+        .context("最新 Release 缺少 SHA256SUMS.txt 校验清单，出于安全原因已取消自动替换")?;
+    let target_name = info
+        .portable_asset_name
+        .context("最新 Release 缺少便携文件名称信息")?;
+
+    let expected_prefix = format!("https://github.com/{}/releases/download/", cfg.repo.trim());
+    if !download_url.starts_with(&expected_prefix) || !checksums_url.starts_with(&expected_prefix) {
+        bail!("更新资源地址不在预期的官方 GitHub Release 路径下，已中止升级");
+    }
+
+    let client = build_http_client(
+        net,
+        net.apply_to_updater,
+        std::time::Duration::from_secs(300),
+        Some(format!("LexBuddy/{}", CURRENT_VERSION)),
+    )?;
+
+    // Mandatory SHA-256 lookup
+    emit_progress("checksum", 0, None, "正在获取 SHA-256 校验清单...");
+    let proxied_cs = apply_proxy(&checksums_url, &cfg.proxy_prefix);
+    let cs_resp = client
+        .get(&proxied_cs)
+        .send()
+        .await
+        .context("获取 SHA-256 校验清单失败")?;
+    if !cs_resp.status().is_success() {
+        bail!("获取 SHA-256 校验清单失败 (HTTP {})", cs_resp.status().as_u16());
+    }
+    let cs_text = cs_resp.text().await.context("读取 SHA-256 校验清单失败")?;
+    let expected_sha256 = parse_sha256_for_asset(&cs_text, &target_name)
+        .with_context(|| format!("校验清单中未找到 {} 的 SHA-256 哈希", target_name))?;
 
     // Download new executable next to current executable
     let mut new_path_os = paths.exe_path.as_os_str().to_os_string();
     new_path_os.push(".new");
     let new_path = PathBuf::from(new_path_os);
 
-    let proxied_dl = apply_proxy(download_url, &cfg.proxy_prefix);
+    let proxied_dl = apply_proxy(&download_url, &cfg.proxy_prefix);
     emit_progress("downloading", 0, None, "正在下载新版本...");
 
     let resp = client.get(&proxied_dl).send().await?;
@@ -204,29 +225,42 @@ pub async fn download_and_install_portable_update(
         .with_context(|| format!("无法在目录中创建临时文件: {}", new_path.display()))?;
     let mut hasher = Sha256::new();
     let mut downloaded = 0u64;
+    let mut last_emit = std::time::Instant::now();
 
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res?;
-        file.write_all(&chunk)?;
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = fs::remove_file(&new_path);
+                return Err(e.into());
+            }
+        };
+        if let Err(e) = file.write_all(&chunk) {
+            let _ = fs::remove_file(&new_path);
+            return Err(e.into());
+        }
         hasher.update(&chunk);
         downloaded += chunk.len() as u64;
-        emit_progress("downloading", downloaded, total, "正在下载新版本...");
+        if last_emit.elapsed() >= std::time::Duration::from_millis(80)
+            || total.map(|t| downloaded >= t).unwrap_or(false)
+        {
+            emit_progress("downloading", downloaded, total, "正在下载新版本...");
+            last_emit = std::time::Instant::now();
+        }
     }
     file.flush()?;
     drop(file);
 
-    // Verify SHA-256 checksum
+    // Mandatory SHA-256 verification
+    emit_progress("verifying", downloaded, total, "正在校验文件完整性...");
     let actual_sha = hex::encode(hasher.finalize());
-    if let Some(expected) = expected_sha256 {
-        emit_progress("verifying", downloaded, total, "正在校验文件完整性...");
-        if !actual_sha.eq_ignore_ascii_case(&expected) {
-            let _ = fs::remove_file(&new_path);
-            bail!(
-                "SHA-256 校验失败！期望 {}，实际 {}",
-                expected,
-                actual_sha
-            );
-        }
+    if !actual_sha.eq_ignore_ascii_case(&expected_sha256) {
+        let _ = fs::remove_file(&new_path);
+        bail!(
+            "SHA-256 校验失败！期望 {}，实际 {}",
+            expected_sha256,
+            actual_sha
+        );
     }
 
     // Atomic-style rename swap on Windows
@@ -251,6 +285,9 @@ pub async fn download_and_install_portable_update(
         .spawn()
         .context("新版本启动失败")?;
 
+    if let Some(state) = tauri::Manager::try_state::<crate::AppState>(&app) {
+        state.allow_exit.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     app.exit(0);
     Ok(())
 }

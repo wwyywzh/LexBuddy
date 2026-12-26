@@ -6,6 +6,7 @@ import type {
   DictionaryInfo,
   HistoryItem,
   NetworkConfig,
+  PendingOpen,
   RuntimeInfo,
   SuggestionItem,
   UpdateCheckResult,
@@ -14,6 +15,7 @@ import type {
 
 export const api = {
   getRuntimeInfo: () => invoke<RuntimeInfo>("get_runtime_info"),
+  takePendingOpen: () => invoke<PendingOpen | null>("take_pending_open"),
   getConfig: () => invoke<AppConfig>("get_config"),
   saveConfig: (newConfig: AppConfig) =>
     invoke<AppConfig>("save_config", { newConfig }),
@@ -47,6 +49,7 @@ export const api = {
 
   askAiStream: (requestId: string, query: string, bypassCache = false) =>
     invoke<void>("ask_ai_stream", { requestId, query, bypassCache }),
+  cancelAiStream: () => invoke<void>("cancel_ai_stream"),
   testAiConfig: (aiConfig: AiConfig, networkConfig?: NetworkConfig) =>
     invoke<string>("test_ai_config", { aiConfig, networkConfig }),
   testNetworkProxy: (networkConfig: NetworkConfig) =>
@@ -54,14 +57,5 @@ export const api = {
   clearAiCache: () => invoke<void>("clear_ai_cache"),
 
   checkUpdate: () => invoke<UpdateCheckResult>("check_update"),
-  installPortableUpdate: (
-    downloadUrl: string,
-    checksumsUrl: string | null,
-    assetName: string | null,
-  ) =>
-    invoke<void>("install_portable_update", {
-      downloadUrl,
-      checksumsUrl,
-      assetName,
-    }),
+  installPortableUpdate: () => invoke<void>("install_portable_update"),
 };

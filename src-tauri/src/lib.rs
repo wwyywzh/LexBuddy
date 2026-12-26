@@ -27,12 +27,21 @@ use crate::db::{Database, DefinitionResult, DictionaryInfo, HistoryItem, Suggest
 use crate::paths::AppPaths;
 use crate::updater::{UpdateCheckResult, CURRENT_VERSION};
 
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct PendingOpen {
+    pub mode: Option<String>,
+    pub settings_section: Option<String>,
+}
+
 pub struct AppState {
     pub paths: AppPaths,
     pub db: Arc<Database>,
     pub config: Mutex<AppConfig>,
     pub hidden_since: Mutex<Option<Instant>>,
     pub active_hotkey: Mutex<Option<String>>,
+    pub hotkey_error: Mutex<Option<String>>,
+    pub pending_open: Mutex<Option<PendingOpen>>,
+    pub ai_cancel_tx: Mutex<tokio::sync::watch::Sender<String>>,
     pub allow_exit: AtomicBool,
 }
 
@@ -44,6 +53,7 @@ pub struct RuntimeInfo {
     pub local_dicts_dir: String,
     pub exe_path: String,
     pub platform: String,
+    pub hotkey_error: Option<String>,
 }
 
 fn attach_window_behaviors(window: &WebviewWindow, app_handle: AppHandle) {
@@ -60,7 +70,11 @@ fn attach_window_behaviors(window: &WebviewWindow, app_handle: AppHandle) {
     });
 }
 
-pub fn show_or_create_main_window(app: &AppHandle, target_mode: Option<&str>) {
+pub fn show_or_create_main_window(
+    app: &AppHandle,
+    target_mode: Option<&str>,
+    settings_section: Option<&str>,
+) {
     if let Some(state) = app.try_state::<AppState>() {
         *state.hidden_since.lock().unwrap() = None;
     }
@@ -73,7 +87,11 @@ pub fn show_or_create_main_window(app: &AppHandle, target_mode: Option<&str>) {
             let _ = apply_window_mode_size(&win, mode);
             let _ = win.emit("app://set-mode", mode);
         }
-        let _ = win.emit("app://focus-search", ());
+        if let Some(section) = settings_section {
+            let _ = win.emit("app://open-settings", section);
+        } else {
+            let _ = win.emit("app://focus-search", ());
+        }
         return;
     }
 
@@ -90,6 +108,14 @@ pub fn show_or_create_main_window(app: &AppHandle, target_mode: Option<&str>) {
             )
         })
         .unwrap_or_else(|| ("mini".to_string(), false));
+
+    // Store one-shot target state so the freshly mounted React app applies the exact mode & tab
+    if let Some(state) = app.try_state::<AppState>() {
+        *state.pending_open.lock().unwrap() = Some(PendingOpen {
+            mode: Some(default_mode.clone()),
+            settings_section: settings_section.map(|s| s.to_string()),
+        });
+    }
 
     let (w, h) = if default_mode == "workspace" {
         (900.0, 600.0)
@@ -118,7 +144,8 @@ pub fn toggle_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let visible = win.is_visible().unwrap_or(false);
         let minimized = win.is_minimized().unwrap_or(false);
-        if visible && !minimized {
+        let focused = win.is_focused().unwrap_or(false);
+        if visible && !minimized && focused {
             let _ = win.hide();
             if let Some(state) = app.try_state::<AppState>() {
                 *state.hidden_since.lock().unwrap() = Some(Instant::now());
@@ -126,7 +153,7 @@ pub fn toggle_main_window(app: &AppHandle) {
             return;
         }
     }
-    show_or_create_main_window(app, None);
+    show_or_create_main_window(app, None, None);
 }
 
 fn apply_window_mode_size(win: &WebviewWindow, mode: &str) -> Result<(), String> {
@@ -140,11 +167,7 @@ fn apply_window_mode_size(win: &WebviewWindow, mode: &str) -> Result<(), String>
     Ok(())
 }
 
-fn register_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), String> {
-    let shortcut: Shortcut = hotkey_str
-        .parse()
-        .map_err(|e| format!("无效的快捷键 '{}': {}", hotkey_str, e))?;
-
+fn unregister_hotkey(app: &AppHandle) {
     let state = app.state::<AppState>();
     let mut prev_guard = state.active_hotkey.lock().unwrap();
     if let Some(prev) = prev_guard.take() {
@@ -152,10 +175,33 @@ fn register_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), String> {
             let _ = app.global_shortcut().unregister(prev_sc);
         }
     }
+}
 
-    app.global_shortcut()
-        .register(shortcut)
-        .map_err(|e| format!("注册全局快捷键 '{}' 失败（可能已被占用）: {}", hotkey_str, e))?;
+fn register_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<(), String> {
+    let shortcut: Shortcut = hotkey_str
+        .parse()
+        .map_err(|e| format!("无效的快捷键 '{}': {}", hotkey_str, e))?;
+
+    let state = app.state::<AppState>();
+    let mut prev_guard = state.active_hotkey.lock().unwrap();
+    let prev_opt = prev_guard.take();
+    if let Some(ref prev) = prev_opt {
+        if let Ok(prev_sc) = prev.parse::<Shortcut>() {
+            let _ = app.global_shortcut().unregister(prev_sc);
+        }
+    }
+
+    if let Err(e) = app.global_shortcut().register(shortcut) {
+        // Restore previous hotkey so user is not left without a shortcut
+        if let Some(prev) = prev_opt {
+            if let Ok(prev_sc) = prev.parse::<Shortcut>() {
+                if app.global_shortcut().register(prev_sc).is_ok() {
+                    *prev_guard = Some(prev);
+                }
+            }
+        }
+        return Err(format!("注册全局快捷键 '{}' 失败（可能已被占用）: {}", hotkey_str, e));
+    }
     *prev_guard = Some(hotkey_str.to_string());
     Ok(())
 }
@@ -171,7 +217,13 @@ fn get_runtime_info(state: State<'_, AppState>) -> RuntimeInfo {
         local_dicts_dir: state.paths.local_dicts_dir.to_string_lossy().to_string(),
         exe_path: state.paths.exe_path.to_string_lossy().to_string(),
         platform: std::env::consts::OS.to_string(),
+        hotkey_error: state.hotkey_error.lock().unwrap().clone(),
     }
+}
+
+#[tauri::command]
+fn take_pending_open(state: State<'_, AppState>) -> Option<PendingOpen> {
+    state.pending_open.lock().unwrap().take()
 }
 
 #[tauri::command]
@@ -181,11 +233,20 @@ fn get_config(state: State<'_, AppState>) -> AppConfig {
 
 #[tauri::command]
 fn save_config(app: AppHandle, state: State<'_, AppState>, new_config: AppConfig) -> Result<AppConfig, String> {
-    let old_hotkey = state.config.lock().unwrap().hotkey.clone();
-    let old_autostart = state.config.lock().unwrap().auto_start;
+    let (old_hotkey, old_autostart) = {
+        let guard = state.config.lock().unwrap();
+        (guard.hotkey.clone(), guard.auto_start)
+    };
 
-    if new_config.hotkey != old_hotkey && !new_config.hotkey.trim().is_empty() {
-        register_hotkey(&app, new_config.hotkey.trim())?;
+    let new_hk = new_config.hotkey.trim();
+    if new_hk != old_hotkey.trim() {
+        if new_hk.is_empty() {
+            unregister_hotkey(&app);
+            *state.hotkey_error.lock().unwrap() = None;
+        } else {
+            register_hotkey(&app, new_hk)?;
+            *state.hotkey_error.lock().unwrap() = None;
+        }
     }
     if new_config.auto_start != old_autostart {
         autostart::set_autostart(new_config.auto_start, &state.paths.exe_path)
@@ -291,11 +352,16 @@ fn reorder_dictionaries(state: State<'_, AppState>, ordered_ids: Vec<i64>) -> Re
 }
 
 #[tauri::command]
-fn suggest_words(state: State<'_, AppState>, query: String, limit: Option<usize>) -> Result<Vec<SuggestionItem>, String> {
-    state
-        .db
-        .suggest_words(&query, limit.unwrap_or(20))
-        .map_err(|e| e.to_string())
+async fn suggest_words(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<SuggestionItem>, String> {
+    let db = state.db.clone();
+    let lim = limit.unwrap_or(20);
+    tokio::task::spawn_blocking(move || db.suggest_words(&query, lim).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -344,6 +410,11 @@ fn ask_ai_stream(
         let guard = state.config.lock().unwrap();
         (guard.ai.clone(), guard.network.clone())
     };
+    let cancel_rx = {
+        let tx = state.ai_cancel_tx.lock().unwrap();
+        let _ = tx.send(request_id.clone());
+        tx.subscribe()
+    };
     let db = state.db.clone();
     let bypass = bypass_cache.unwrap_or(false);
 
@@ -356,6 +427,7 @@ fn ask_ai_stream(
             request_id.clone(),
             query,
             bypass,
+            cancel_rx,
         )
         .await
         {
@@ -369,6 +441,12 @@ fn ask_ai_stream(
         }
     });
     Ok(())
+}
+
+#[tauri::command]
+fn cancel_ai_stream(state: State<'_, AppState>) {
+    let tx = state.ai_cancel_tx.lock().unwrap();
+    let _ = tx.send(String::new());
 }
 
 #[tauri::command]
@@ -411,26 +489,15 @@ async fn check_update(state: State<'_, AppState>) -> Result<UpdateCheckResult, S
 async fn install_portable_update(
     app: AppHandle,
     state: State<'_, AppState>,
-    download_url: String,
-    checksums_url: Option<String>,
-    asset_name: Option<String>,
 ) -> Result<(), String> {
     let (cfg, net_cfg) = {
         let guard = state.config.lock().unwrap();
         (guard.updater.clone(), guard.network.clone())
     };
     let paths = state.paths.clone();
-    updater::download_and_install_portable_update(
-        app,
-        &cfg,
-        &net_cfg,
-        &paths,
-        &download_url,
-        checksums_url.as_deref(),
-        asset_name.as_deref(),
-    )
-    .await
-    .map_err(|e| e.to_string())
+    updater::download_and_install_portable_update(app, &cfg, &net_cfg, &paths)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -438,17 +505,14 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
     let config = AppConfig::load(&paths.config_path);
     let db = Arc::new(Database::open(paths.clone()).expect("Failed to initialize LexBuddy database"));
     let db_for_protocol = db.clone();
-
-    // Auto-scan portable dicts/ folder in background on startup
     let db_for_scan = db.clone();
-    std::thread::spawn(move || {
-        let _ = db_for_scan.scan_local_dicts_dir();
-    });
 
     let initial_hotkey = config.hotkey.clone();
     let should_start_minimized = start_minimized_arg || config.start_minimized;
     let initial_mode = config.default_window_mode.clone();
     let initial_pinned = config.always_on_top;
+
+    let (ai_cancel_tx, _) = tokio::sync::watch::channel(String::new());
 
     let app_state = AppState {
         paths,
@@ -460,13 +524,16 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
             None
         }),
         active_hotkey: Mutex::new(None),
+        hotkey_error: Mutex::new(None),
+        pending_open: Mutex::new(None),
+        ai_cancel_tx: Mutex::new(ai_cancel_tx),
         allow_exit: AtomicBool::new(false),
     };
 
     let app = tauri::Builder::default()
         .manage(app_state)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_or_create_main_window(app, None);
+            show_or_create_main_window(app, None, None);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -507,7 +574,16 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
                 .unwrap()
         })
         .setup(move |app| {
-            // 1. Setup System Tray
+            // 1. Auto-scan portable dicts/ folder in background and notify frontend if new dicts imported
+            let handle_for_scan = app.handle().clone();
+            std::thread::spawn(move || {
+                let imported = db_for_scan.scan_local_dicts_dir();
+                if !imported.is_empty() {
+                    let _ = handle_for_scan.emit("dicts://changed", ());
+                }
+            });
+
+            // 2. Setup System Tray
             let show_i = MenuItem::with_id(app, "show", "打开查词", true, None::<&str>)?;
             let mini_i = MenuItem::with_id(app, "mode_mini", "迷你卡片模式", true, None::<&str>)?;
             let work_i = MenuItem::with_id(app, "mode_workspace", "完整工作台", true, None::<&str>)?;
@@ -520,13 +596,10 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
                 .tooltip("LexBuddy 词典（左键唤起查词）")
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => show_or_create_main_window(app, None),
-                    "mode_mini" => show_or_create_main_window(app, Some("mini")),
-                    "mode_workspace" => show_or_create_main_window(app, Some("workspace")),
-                    "check_update" => {
-                        show_or_create_main_window(app, Some("workspace"));
-                        let _ = app.emit("app://open-settings", "updater");
-                    }
+                    "show" => show_or_create_main_window(app, None, None),
+                    "mode_mini" => show_or_create_main_window(app, Some("mini"), None),
+                    "mode_workspace" => show_or_create_main_window(app, Some("workspace"), None),
+                    "check_update" => show_or_create_main_window(app, Some("workspace"), Some("updater")),
                     "quit" => {
                         if let Some(state) = app.try_state::<AppState>() {
                             state.allow_exit.store(true, Ordering::SeqCst);
@@ -551,12 +624,16 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
             }
             tray_builder.build(app)?;
 
-            // 2. Register global hotkey
+            // 3. Register global hotkey (record conflict error for UI instead of silent swallow)
             if !initial_hotkey.trim().is_empty() {
-                let _ = register_hotkey(app.handle(), initial_hotkey.trim());
+                if let Err(err_msg) = register_hotkey(app.handle(), initial_hotkey.trim()) {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        *state.hotkey_error.lock().unwrap() = Some(err_msg);
+                    }
+                }
             }
 
-            // 3. Configure initial main window behavior
+            // 4. Configure initial main window behavior
             if let Some(win) = app.get_webview_window("main") {
                 attach_window_behaviors(&win, app.handle().clone());
                 let _ = apply_window_mode_size(&win, &initial_mode);
@@ -569,7 +646,7 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
                 }
             }
 
-            // 4. Background deep-sleep monitor: destroy hidden WebView after idle timeout to drop RAM to ~6-12MB
+            // 5. Background deep-sleep monitor: destroy hidden WebView after idle timeout to drop RAM to ~6-12MB
             let handle_for_sleep = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(30));
@@ -601,6 +678,7 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
         })
         .invoke_handler(tauri::generate_handler![
             get_runtime_info,
+            take_pending_open,
             get_config,
             save_config,
             set_window_mode,
@@ -619,6 +697,7 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
             toggle_vocab,
             list_vocab,
             ask_ai_stream,
+            cancel_ai_stream,
             test_ai_config,
             test_network_proxy,
             clear_ai_cache,

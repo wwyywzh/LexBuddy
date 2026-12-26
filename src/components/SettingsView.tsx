@@ -32,6 +32,7 @@ interface SettingsViewProps {
   initialSection?: SettingsSection;
   onConfigSaved: (cfg: AppConfig) => void;
   onPreviewAppearance: (patch: Partial<Pick<AppConfig, "theme" | "color_theme" | "font_size">>) => void;
+  onResetPreview: () => void;
 }
 
 const COLOR_THEMES: { id: ColorTheme; label: string; desc: string; swatch: string; surface: string }[] = [
@@ -71,6 +72,7 @@ export function SettingsView({
   initialSection = "general",
   onConfigSaved,
   onPreviewAppearance,
+  onResetPreview,
 }: SettingsViewProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [draft, setDraft] = useState<AppConfig>(config);
@@ -97,6 +99,13 @@ export function SettingsView({
   useEffect(() => {
     setSection(initialSection);
   }, [initialSection]);
+
+  // Revert unsaved appearance previews when navigating away from Settings
+  useEffect(() => {
+    return () => {
+      onResetPreview();
+    };
+  }, [onResetPreview]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -186,11 +195,7 @@ export function SettingsView({
     setInstallingUpdate(true);
     setUpdateError(null);
     try {
-      await api.installPortableUpdate(
-        updateInfo.portable_download_url,
-        updateInfo.checksums_url,
-        updateInfo.portable_asset_name,
-      );
+      await api.installPortableUpdate();
     } catch (e) {
       setUpdateError(String(e));
       setInstallingUpdate(false);
@@ -384,7 +389,7 @@ export function SettingsView({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="space-y-1 block">
-                  <span style={{ color: "var(--text-secondary)" }}>全局唤起快捷键</span>
+                  <span style={{ color: "var(--text-secondary)" }}>全局唤起快捷键（留空可禁用）</span>
                   <input
                     type="text"
                     value={draft.hotkey}
@@ -415,6 +420,12 @@ export function SettingsView({
                   </select>
                 </label>
               </div>
+
+              {runtimeInfo?.hotkey_error && (
+                <div className="px-3 py-2 rounded-lg text-xs bg-amber-500/12 text-amber-600 dark:text-amber-400">
+                  {runtimeInfo.hotkey_error}
+                </div>
+              )}
 
               <div className="pt-1 space-y-2.5">
                 <label className="flex items-center gap-2.5 cursor-pointer">

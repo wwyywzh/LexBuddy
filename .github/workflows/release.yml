@@ -37,14 +37,28 @@ jobs:
         with:
           workspaces: "./src-tauri -> target"
 
-      - name: Resolve version
+      - name: Resolve and verify version
         id: meta
         shell: pwsh
         run: |
           $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $tauri = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $cargoRaw = Get-Content src-tauri/Cargo.toml -Raw
+          if ($cargoRaw -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVer = $Matches[1]
+          } else {
+            throw "Failed to parse version from src-tauri/Cargo.toml"
+          }
           $ver = $pkg.version
+          if ($tauri.version -ne $ver -or $cargoVer -ne $ver) {
+            throw "Version mismatch: package.json=$ver, tauri.conf.json=$($tauri.version), Cargo.toml=$cargoVer"
+          }
           if ($env:GITHUB_REF -like "refs/tags/v*") {
-            $ver = $env:GITHUB_REF.Substring("refs/tags/v".Length)
+            $tagVer = $env:GITHUB_REF.Substring("refs/tags/v".Length)
+            if ($tagVer -ne $ver) {
+              throw "Tag version mismatch: tag=$tagVer, manifests=$ver"
+            }
+            $ver = $tagVer
           }
           echo "version=$ver" >> $env:GITHUB_OUTPUT
 

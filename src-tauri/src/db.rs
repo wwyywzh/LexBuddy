@@ -1,17 +1,17 @@
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::mdx::parser::{
     extract_mdx_link_target, parse_mdict_index, read_mdx_entry_html, read_record_bytes,
     rewrite_mdx_html, RecordBlockMeta,
 };
-use crate::paths::AppPaths;
+use crate::paths::{normalize_path, AppPaths};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DictionaryInfo {
@@ -66,20 +66,22 @@ struct MddMeta {
 }
 
 pub struct Database {
-    conn: Mutex<Connection>,
+    write_conn: Mutex<Connection>,
+    read_conn: Mutex<Connection>,
     paths: AppPaths,
 }
 
 impl Database {
     pub fn open(paths: AppPaths) -> Result<Self> {
-        let conn = Connection::open(&paths.db_path)
+        let write_conn = Connection::open(&paths.db_path)
             .with_context(|| format!("Failed to open SQLite DB at {}", paths.db_path.display()))?;
-        conn.execute_batch(
+        write_conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA temp_store = MEMORY;
+            PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS dictionaries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -138,8 +140,22 @@ impl Database {
             ",
         )?;
 
+        let read_conn = Connection::open_with_flags(
+            &paths.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("Failed to open read-only SQLite DB at {}", paths.db_path.display()))?;
+        read_conn.execute_batch(
+            "
+            PRAGMA query_only = ON;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA busy_timeout = 5000;
+            ",
+        )?;
+
         Ok(Self {
-            conn: Mutex::new(conn),
+            write_conn: Mutex::new(write_conn),
+            read_conn: Mutex::new(read_conn),
             paths,
         })
     }
@@ -174,7 +190,9 @@ impl Database {
         if !mdx_path.is_file() {
             bail!("File does not exist: {}", mdx_path.display());
         }
-        let abs_mdx = fs::canonicalize(mdx_path).unwrap_or_else(|_| mdx_path.to_path_buf());
+        let abs_mdx = fs::canonicalize(mdx_path)
+            .map(|p| normalize_path(&p))
+            .unwrap_or_else(|_| normalize_path(mdx_path));
         let (stored_mdx, is_relative) = self.paths.to_stored_path(&abs_mdx);
         let file_size = fs::metadata(&abs_mdx).map(|m| m.len() as i64).unwrap_or(0);
 
@@ -198,7 +216,7 @@ impl Database {
         }
         let mdd_meta_json = serde_json::to_string(&mdd_metas)?;
 
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.write_conn.lock().unwrap();
         let tx = conn.transaction()?;
 
         // Replace existing entry if same mdx_path was previously imported
@@ -321,7 +339,9 @@ impl Database {
                         .map(|e| e.eq_ignore_ascii_case("mdx"))
                         .unwrap_or(false)
                 {
-                    let abs = fs::canonicalize(&p).unwrap_or(p);
+                    let abs = fs::canonicalize(&p)
+                        .map(|c| normalize_path(&c))
+                        .unwrap_or_else(|_| normalize_path(&p));
                     let (stored, _) = self.paths.to_stored_path(&abs);
                     if !existing_paths.contains(&stored) {
                         if let Ok(info) = self.import_mdx(&abs) {
@@ -335,7 +355,7 @@ impl Database {
     }
 
     pub fn list_dictionaries(&self) -> Result<Vec<DictionaryInfo>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, name, description, mdx_path, mdd_meta_json, is_relative,
                     enabled, sort_order, entry_count, file_size, indexed_at
@@ -368,7 +388,7 @@ impl Database {
     }
 
     pub fn set_dictionary_enabled(&self, dict_id: i64, enabled: bool) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.write_conn.lock().unwrap();
         conn.execute(
             "UPDATE dictionaries SET enabled = ?1 WHERE id = ?2",
             params![if enabled { 1 } else { 0 }, dict_id],
@@ -377,13 +397,13 @@ impl Database {
     }
 
     pub fn delete_dictionary(&self, dict_id: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.write_conn.lock().unwrap();
         conn.execute("DELETE FROM dictionaries WHERE id = ?1", params![dict_id])?;
         Ok(())
     }
 
     pub fn reorder_dictionaries(&self, ordered_ids: &[i64]) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.write_conn.lock().unwrap();
         let tx = conn.transaction()?;
         for (idx, id) in ordered_ids.iter().enumerate() {
             tx.execute(
@@ -395,14 +415,14 @@ impl Database {
         Ok(())
     }
 
-    /// Fast prefix suggestion search across enabled dictionaries.
+    /// Fast prefix suggestion search across enabled dictionaries (WAL concurrent read).
     pub fn suggest_words(&self, query: &str, limit: usize) -> Result<Vec<SuggestionItem>> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return Ok(Vec::new());
         }
         let upper_bound = format!("{}\u{10FFFF}", q);
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT MIN(e.word) AS display_word, COUNT(DISTINCT e.dict_id) AS cnt
              FROM entries e
@@ -421,7 +441,8 @@ impl Database {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
-    /// Look up a word across all enabled dictionaries, resolving `@@@LINK=` redirects cleanly.
+    /// Look up a word across all enabled dictionaries, resolving ALL duplicate keys and
+    /// `@@@LINK=` redirects cleanly with cycle detection and record deduplication.
     pub fn lookup_word(&self, word: &str) -> Result<Vec<DefinitionResult>> {
         let trimmed = word.trim();
         if trimmed.is_empty() {
@@ -429,9 +450,9 @@ impl Database {
         }
         let lower = trimmed.to_lowercase();
 
-        // Query enabled dictionary metadata + exact hits
+        // Query enabled dictionary metadata via read_conn (never blocked by imports)
         let dict_rows: Vec<(i64, String, String, bool, String, String)> = {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.read_conn.lock().unwrap();
             let mut stmt = conn.prepare(
                 "SELECT id, name, mdx_path, is_relative, encoding, record_blocks_json
                  FROM dictionaries WHERE enabled = 1 ORDER BY sort_order ASC, id ASC",
@@ -458,58 +479,77 @@ impl Database {
             let record_blocks: Vec<RecordBlockMeta> =
                 serde_json::from_str(&blocks_json).unwrap_or_default();
 
-            let mut current_query = lower.clone();
-            let mut redirected_from: Option<String> = None;
+            let mut queue: VecDeque<(String, usize, Option<String>)> = VecDeque::new();
+            queue.push_back((lower.clone(), 0, None));
+            let mut visited_queries: HashSet<String> = HashSet::new();
+            visited_queries.insert(lower.clone());
+            let mut seen_records: HashSet<(u64, u64)> = HashSet::new();
 
-            for hop in 0..4 {
-                let hit: Option<(String, u64, u64)> = {
-                    let conn = self.conn.lock().unwrap();
-                    conn.query_row(
+            let mut primary_word: Option<String> = None;
+            let mut primary_redirect: Option<String> = None;
+            let mut html_parts: Vec<String> = Vec::new();
+
+            while let Some((current_query, hop, redir_from)) = queue.pop_front() {
+                let hits: Vec<(String, u64, u64)> = {
+                    let conn = self.read_conn.lock().unwrap();
+                    let mut stmt = conn.prepare(
                         "SELECT word, record_offset, record_length
                          FROM entries
                          WHERE dict_id = ?1 AND word_lower = ?2
-                         LIMIT 1",
-                        params![dict_id, current_query],
-                        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)),
-                    )
-                    .ok()
+                         ORDER BY id ASC",
+                    )?;
+                    let iter = stmt.query_map(params![dict_id, current_query], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get::<_, i64>(1)? as u64,
+                            r.get::<_, i64>(2)? as u64,
+                        ))
+                    })?;
+                    iter.filter_map(|r| r.ok()).collect()
                 };
 
-                let Some((matched_word, offset, length)) = hit else {
-                    break;
-                };
-
-                let Ok(raw_html) =
-                    read_mdx_entry_html(&abs_path, &record_blocks, &encoding, offset, length)
-                else {
-                    break;
-                };
-
-                if let Some(target) = extract_mdx_link_target(&raw_html) {
-                    if hop == 0 {
-                        redirected_from = Some(matched_word);
+                for (matched_word, offset, length) in hits {
+                    if !seen_records.insert((offset, length)) {
+                        continue;
                     }
-                    let next_lower = target.to_lowercase();
-                    if next_lower == current_query {
-                        break;
+                    let Ok(raw_html) =
+                        read_mdx_entry_html(&abs_path, &record_blocks, &encoding, offset, length)
+                    else {
+                        continue;
+                    };
+
+                    if let Some(target) = extract_mdx_link_target(&raw_html) {
+                        if hop < 4 {
+                            let next_lower = target.to_lowercase();
+                            if visited_queries.insert(next_lower.clone()) {
+                                let next_redir = redir_from.clone().or(Some(matched_word));
+                                queue.push_back((next_lower, hop + 1, next_redir));
+                            }
+                        }
+                        continue;
                     }
-                    current_query = next_lower;
-                    continue;
+
+                    if primary_word.is_none() {
+                        primary_word = Some(matched_word);
+                        primary_redirect = redir_from.clone();
+                    }
+                    html_parts.push(rewrite_mdx_html(&raw_html, dict_id));
                 }
+            }
 
-                let rewritten = rewrite_mdx_html(&raw_html, dict_id);
+            if !html_parts.is_empty() {
+                let combined_html = html_parts.join("\n<hr class=\"lex-entry-sep\" />\n");
                 results.push(DefinitionResult {
                     dict_id,
-                    dict_name: dict_name.clone(),
-                    word: matched_word,
-                    redirected_from,
-                    html: rewritten,
+                    dict_name,
+                    word: primary_word.unwrap_or_else(|| trimmed.to_string()),
+                    redirected_from: primary_redirect,
+                    html: combined_html,
                 });
-                break;
             }
         }
 
-        // Record in lookup history
+        // Record in lookup history (best-effort; do not fail lookup if write DB is busy importing)
         if !trimmed.is_empty() {
             let _ = self.record_history(trimmed);
         }
@@ -518,12 +558,12 @@ impl Database {
     }
 
     /// Read a static asset (`.css`, `.png`, `.mp3`, etc.) from a dictionary's `.mdd` archive,
-    /// or fall back to a loose file residing in the same folder as the `.mdx`.
+    /// or fall back to a loose file residing strictly inside the same folder as the `.mdx`.
     pub fn read_mdd_resource(&self, dict_id: i64, resource_path: &str) -> Result<Option<(Vec<u8>, String)>> {
         let norm_key = normalize_mdd_key(resource_path);
 
         let (mdx_stored, mdx_rel, mdd_meta_json, mdd_hit): (String, bool, String, Option<(usize, u64, u64)>) = {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.read_conn.lock().unwrap();
             let (mdx_stored, mdx_rel_i, mdd_json): (String, i64, String) = conn.query_row(
                 "SELECT mdx_path, is_relative, mdd_meta_json FROM dictionaries WHERE id = ?1",
                 params![dict_id],
@@ -566,13 +606,17 @@ impl Database {
         // Fallback: loose asset file next to the `.mdx` (very common for external `.css`/`.js`)
         let mdx_abs = self.paths.resolve_stored_path(&mdx_stored, mdx_rel);
         if let Some(parent) = mdx_abs.parent() {
-            let clean_rel = resource_path.trim_start_matches('/').replace('\\', "/");
-            // Prevent path traversal outside dictionary folder
-            if !clean_rel.contains("..") {
-                let candidate = parent.join(&clean_rel);
+            if let Some(safe_rel) = safe_relative_subpath(resource_path) {
+                let candidate = parent.join(safe_rel);
                 if candidate.is_file() {
-                    let bytes = fs::read(&candidate)?;
-                    return Ok(Some((bytes, mime)));
+                    if let (Ok(canon_parent), Ok(canon_cand)) =
+                        (fs::canonicalize(parent), fs::canonicalize(&candidate))
+                    {
+                        if normalize_path(&canon_cand).starts_with(normalize_path(&canon_parent)) {
+                            let bytes = fs::read(&canon_cand)?;
+                            return Ok(Some((bytes, mime)));
+                        }
+                    }
                 }
             }
         }
@@ -581,7 +625,7 @@ impl Database {
     }
 
     pub fn record_history(&self, word: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.write_conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT INTO history (word, count, last_looked_up) VALUES (?1, 1, ?2)
@@ -592,7 +636,7 @@ impl Database {
     }
 
     pub fn get_history(&self, limit: usize) -> Result<Vec<HistoryItem>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT word, count, last_looked_up FROM history ORDER BY last_looked_up DESC LIMIT ?1",
         )?;
@@ -607,13 +651,13 @@ impl Database {
     }
 
     pub fn clear_history(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.write_conn.lock().unwrap();
         conn.execute("DELETE FROM history", [])?;
         Ok(())
     }
 
     pub fn toggle_vocab(&self, word: &str, note: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.write_conn.lock().unwrap();
         let exists: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM vocab WHERE word = ?1)",
@@ -635,7 +679,7 @@ impl Database {
     }
 
     pub fn list_vocab(&self) -> Result<Vec<VocabItem>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT word, note, created_at FROM vocab ORDER BY created_at DESC",
         )?;
@@ -650,7 +694,7 @@ impl Database {
     }
 
     pub fn get_ai_cache(&self, query_key: &str) -> Option<String> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn.lock().unwrap();
         conn.query_row(
             "SELECT response_md FROM ai_cache WHERE query_key = ?1",
             params![query_key],
@@ -660,7 +704,7 @@ impl Database {
     }
 
     pub fn put_ai_cache(&self, query_key: &str, query_text: &str, model: &str, response_md: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.write_conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT INTO ai_cache (query_key, query_text, model, response_md, created_at)
@@ -672,9 +716,37 @@ impl Database {
     }
 
     pub fn clear_ai_cache(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.write_conn.lock().unwrap();
         conn.execute("DELETE FROM ai_cache", [])?;
         Ok(())
+    }
+}
+
+/// Strictly validate a relative asset path so Windows drive prefixes (`C:/...`),
+/// UNC paths, root dirs, null bytes, and parent directory (`..`) segments are rejected.
+pub fn safe_relative_subpath(raw: &str) -> Option<PathBuf> {
+    let cleaned = raw.trim_start_matches(['/', '\\']).replace('\\', "/");
+    if cleaned.is_empty() || cleaned.contains('\0') {
+        return None;
+    }
+    // Reject Windows drive letter prefix like "C:/Windows/win.ini" or "c:foo" on all OSes
+    if cleaned.len() >= 2
+        && cleaned.as_bytes()[0].is_ascii_alphabetic()
+        && cleaned.as_bytes()[1] == b':'
+    {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(&cleaned).components() {
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            _ => return None,
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
     }
 }
 
@@ -780,6 +852,68 @@ mod tests {
         let res = db.read_mdd_resource(info.id, "style.css")?.unwrap();
         assert_eq!(res.0, b"b { color: blue; }");
         assert!(res.1.starts_with("text/css"));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_safe_relative_subpath() {
+        assert_eq!(
+            safe_relative_subpath("css/style.css"),
+            Some(PathBuf::from("css").join("style.css"))
+        );
+        assert_eq!(
+            safe_relative_subpath(r"\audio\us\hello.mp3"),
+            Some(PathBuf::from("audio").join("us").join("hello.mp3"))
+        );
+        assert_eq!(safe_relative_subpath("C:/Windows/win.ini"), None);
+        assert_eq!(safe_relative_subpath(r"c:\secret.txt"), None);
+        assert_eq!(safe_relative_subpath("../secret.txt"), None);
+        assert_eq!(safe_relative_subpath("assets/../../secret.txt"), None);
+        assert_eq!(safe_relative_subpath("a\0b.png"), None);
+        assert_eq!(safe_relative_subpath(""), None);
+    }
+
+    #[test]
+    fn test_duplicate_keys_merged_in_lookup() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lexbuddy_dup_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data"))?;
+        fs::create_dir_all(dir.join("dicts"))?;
+
+        let paths = AppPaths {
+            exe_path: dir.join("LexBuddy.exe"),
+            exe_dir: dir.clone(),
+            data_dir: dir.join("data"),
+            webview_dir: dir.join("data/webview2"),
+            local_dicts_dir: dir.join("dicts"),
+            db_path: dir.join("data/lexbuddy.db"),
+            config_path: dir.join("data/config.json"),
+            is_portable: true,
+        };
+
+        let mdx_path = dir.join("dicts/dup.mdx");
+        let mdx_bytes = build_synthetic_mdict_v2(
+            "Dup Dict",
+            false,
+            &[
+                ("lead", b"<div>(verb) to guide</div>\0"),
+                ("Lead", b"<div>(noun) a heavy metal</div>\0"),
+                ("guide_alias", b"@@@LINK=lead\0"),
+            ],
+        )?;
+        fs::write(&mdx_path, mdx_bytes)?;
+
+        let db = Database::open(paths)?;
+        db.import_mdx(&mdx_path)?;
+
+        let defs = db.lookup_word("guide_alias")?;
+        assert_eq!(defs.len(), 1);
+        assert!(defs[0].html.contains("to guide"));
+        assert!(defs[0].html.contains("a heavy metal"));
+        assert!(defs[0].html.contains("lex-entry-sep"));
+        assert_eq!(defs[0].redirected_from.as_deref(), Some("guide_alias"));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
