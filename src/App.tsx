@@ -10,7 +10,6 @@ import {
   Pin,
   Search,
   Settings,
-  Sparkles,
   Star,
   Trash2,
   Volume2,
@@ -723,37 +722,12 @@ export default function App() {
               {/* Scrollable Results Stream */}
               <main className="flex-1 overflow-y-auto p-4 space-y-3">
                 {!activeQuery ? (
-                  <div className="h-full flex flex-col items-center justify-center text-center px-4 py-8 space-y-3">
-                    <BrandIcon className="w-12 h-12 drop-shadow-sm" />
-                    <div className="space-y-1">
-                      <div className="text-sm font-semibold">LexBuddy 已就绪</div>
-                      <p className="text-xs leading-relaxed max-w-xs" style={{ color: "var(--text-muted)" }}>
-                        {enabledDictCount > 0
-                          ? `已挂载 ${enabledDictCount} 本本地 MDX 词典。输入单词秒出释义，粘贴长句自动呼出 AI 解析。`
-                          : "尚未导入本地 MDX 词典。你可以先导入 .mdx/.mdd 词典，或配置 OpenAI API 直接开始查词。"}
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                      <button
-                        onClick={openLibrary}
-                        className="px-3 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer hover:opacity-90"
-                        style={{ background: "var(--accent)" }}
-                      >
-                        导入 .mdx 词典
-                      </button>
-                      <button
-                        onClick={openAiSettings}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer"
-                        style={{
-                          background: "var(--bg-card)",
-                          borderColor: "var(--border-subtle)",
-                          color: "var(--text-primary)",
-                        }}
-                      >
-                        <Sparkles className="w-3.5 h-3.5 text-blue-500" />
-                        配置 OpenAI API
-                      </button>
-                    </div>
+                  <div className="h-full flex flex-col items-center justify-center text-center px-4 py-8 space-y-2.5">
+                    <BrandIcon className="w-12 h-12 drop-shadow-sm opacity-90" />
+                    <div className="text-sm font-semibold tracking-tight">LexBuddy</div>
+                    <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                      输入单词或粘贴句子，按 Enter 开始查询
+                    </p>
                   </div>
                 ) : (
                   <>

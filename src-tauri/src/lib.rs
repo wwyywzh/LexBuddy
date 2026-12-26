@@ -8,6 +8,7 @@ pub mod paths;
 pub mod updater;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, Size, State, WebviewUrl, WebviewWindow,
+    AppHandle, Emitter, LogicalSize, Manager, RunEvent, Size, State, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
@@ -32,6 +33,7 @@ pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub hidden_since: Mutex<Option<Instant>>,
     pub active_hotkey: Mutex<Option<String>>,
+    pub allow_exit: AtomicBool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -458,9 +460,10 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
             None
         }),
         active_hotkey: Mutex::new(None),
+        allow_exit: AtomicBool::new(false),
     };
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(app_state)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_or_create_main_window(app, None);
@@ -525,6 +528,9 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
                         let _ = app.emit("app://open-settings", "updater");
                     }
                     "quit" => {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            state.allow_exit.store(true, Ordering::SeqCst);
+                        }
                         app.exit(0);
                     }
                     _ => {}
@@ -619,6 +625,19 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
             check_update,
             install_portable_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("Error while running LexBuddy");
+        .build(tauri::generate_context!())
+        .expect("Error while building LexBuddy");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::ExitRequested { api, code, .. } = event {
+            let explicit_exit = app_handle
+                .try_state::<AppState>()
+                .map(|s| s.allow_exit.load(Ordering::SeqCst))
+                .unwrap_or(false);
+            if code.is_none() && !explicit_exit {
+                // Keep system-tray process alive when WebView window is destroyed during deep sleep
+                api.prevent_exit();
+            }
+        }
+    });
 }
