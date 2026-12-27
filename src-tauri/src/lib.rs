@@ -667,24 +667,30 @@ fn ask_ai_stream(
     };
     let cached_client = {
         let mut guard = state.ai_http_client.lock().unwrap();
-        let existing = match *guard {
-            Some((ref prev_net, ref client)) if prev_net == &net_cfg => Some(client.clone()),
-            _ => None,
-        };
-        match existing {
-            Some(client) => Some(client),
-            None => match net::build_streaming_http_client(
-                &net_cfg,
-                net_cfg.apply_to_ai,
-                Duration::from_secs(20),
-                None,
-            ) {
-                Ok(client) => {
-                    *guard = Some((net_cfg.clone(), client.clone()));
-                    Some(client)
-                }
-                Err(_) => None,
-            },
+        if net_cfg.proxy_mode.trim().eq_ignore_ascii_case("system") {
+            // Do not cache system-proxy clients across requests so live Windows proxy changes take effect.
+            *guard = None;
+            None
+        } else {
+            let existing = match *guard {
+                Some((ref prev_net, ref client)) if prev_net == &net_cfg => Some(client.clone()),
+                _ => None,
+            };
+            match existing {
+                Some(client) => Some(client),
+                None => match net::build_streaming_http_client(
+                    &net_cfg,
+                    net_cfg.apply_to_ai,
+                    Duration::from_secs(20),
+                    None,
+                ) {
+                    Ok(client) => {
+                        *guard = Some((net_cfg.clone(), client.clone()));
+                        Some(client)
+                    }
+                    Err(_) => None,
+                },
+            }
         }
     };
     let db = state.db.clone();

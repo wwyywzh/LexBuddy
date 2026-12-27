@@ -275,6 +275,8 @@ export function SettingsView({
     openUrl(url).catch((e) => setUpdateError(`无法打开浏览器链接: ${String(e)}`));
   };
 
+  const isDirty = JSON.stringify(draft) !== JSON.stringify(config);
+
   const inputCls =
     "w-full px-3 py-1.5 rounded-lg border text-xs outline-none focus:ring-2 focus:ring-blue-500/30";
   const compactInputCls =
@@ -315,7 +317,7 @@ export function SettingsView({
             style={{ background: "var(--accent)" }}
           >
             <Save className="w-3.5 h-3.5" />
-            {saving ? "保存中..." : "保存设置"}
+            {saving ? "保存中..." : isDirty ? "保存设置 *" : "保存设置"}
           </button>
         </div>
       </div>

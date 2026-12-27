@@ -1,6 +1,6 @@
 use anyhow::{bail, Result};
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -29,20 +29,91 @@ pub struct AiErrorEvent {
     pub message: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct SsePayload {
-    choices: Option<Vec<SseChoice>>,
+fn extract_content_string(val: &serde_json::Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(arr) = val.as_array() {
+        let mut combined = String::new();
+        for item in arr {
+            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                combined.push_str(t);
+            } else if let Some(t) = item.get("content").and_then(|v| v.as_str()) {
+                combined.push_str(t);
+            }
+        }
+        if !combined.is_empty() {
+            return Some(combined);
+        }
+    }
+    None
 }
 
-#[derive(Debug, Deserialize)]
-struct SseChoice {
-    delta: Option<SseDelta>,
-    message: Option<SseDelta>,
+fn extract_api_error_value(v: &serde_json::Value) -> Option<String> {
+    if let Some(err_val) = v.get("error") {
+        if !err_val.is_null() {
+            if let Some(msg) = err_val.get("message").and_then(|m| m.as_str()) {
+                if !msg.trim().is_empty() {
+                    return Some(msg.to_string());
+                }
+            }
+            if let Some(msg) = err_val.as_str() {
+                if !msg.trim().is_empty() {
+                    return Some(msg.to_string());
+                }
+            }
+            return Some(err_val.to_string());
+        }
+    }
+    if v.get("type").and_then(|t| t.as_str()) == Some("error") {
+        if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
+            if !msg.trim().is_empty() {
+                return Some(msg.to_string());
+            }
+        }
+    }
+    None
 }
 
-#[derive(Debug, Deserialize)]
-struct SseDelta {
-    content: Option<String>,
+fn parse_sse_delta_result(data: &str) -> std::result::Result<(Option<String>, bool), String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+        return Ok((None, false));
+    };
+    if let Some(err_msg) = extract_api_error_value(&v) {
+        return Err(err_msg);
+    }
+    if let Some(choice) = v
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+    {
+        let delta = choice.get("delta");
+        let message = choice.get("message");
+        let content = delta
+            .and_then(|d| d.get("content"))
+            .and_then(extract_content_string)
+            .or_else(|| {
+                message
+                    .and_then(|m| m.get("content"))
+                    .and_then(extract_content_string)
+            })
+            .or_else(|| choice.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()));
+        let saw_reasoning = delta
+            .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
+            .and_then(|r| r.as_str())
+            .is_some_and(|s| !s.is_empty())
+            || message
+                .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
+                .and_then(|r| r.as_str())
+                .is_some_and(|s| !s.is_empty());
+        return Ok((content, saw_reasoning));
+    }
+    let fallback_text = v
+        .get("delta")
+        .and_then(|d| d.get("text").or_else(|| d.get("content")))
+        .and_then(extract_content_string)
+        .or_else(|| v.get("output_text").and_then(extract_content_string));
+    Ok((fallback_text, false))
 }
 
 /// Detect OpenAI reasoning models (o1/o3/o4/gpt-5 families) that reject custom `temperature`.
@@ -189,6 +260,22 @@ fn is_unsupported_thinking_param_error(status: reqwest::StatusCode, body: &str) 
         || lower.contains("reasoning")
 }
 
+fn is_unsupported_temperature_error(status: reqwest::StatusCode, body: &str) -> bool {
+    let code = status.as_u16();
+    if code != 400 && code != 422 {
+        return false;
+    }
+    body.to_ascii_lowercase().contains("temperature")
+}
+
+fn is_unsupported_stream_error(status: reqwest::StatusCode, body: &str) -> bool {
+    let code = status.as_u16();
+    if code != 400 && code != 422 {
+        return false;
+    }
+    body.to_ascii_lowercase().contains("stream")
+}
+
 pub fn make_ai_cache_key(
     query: &str,
     model: &str,
@@ -275,66 +362,236 @@ pub async fn stream_ai_explanation(
         { "role": "user", "content": trimmed }
     ]);
 
-    let (payload, applied_thinking) = build_chat_payload(&cfg, messages.clone(), true, true);
-    let send_once = |body_json: &serde_json::Value| {
-        let mut req = client
-            .post(&endpoint)
-            .header("Content-Type", "application/json")
-            .json(body_json);
-        if !cfg.api_key.trim().is_empty() {
-            req = req.bearer_auth(cfg.api_key.trim());
+    let send_with_retries = |use_stream: bool| {
+        let client = &client;
+        let endpoint = &endpoint;
+        let cfg = &cfg;
+        let messages = &messages;
+        async move {
+            let send_raw = |body_json: &serde_json::Value| {
+                let mut req = client
+                    .post(endpoint)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "text/event-stream, application/json")
+                    .json(body_json);
+                if !cfg.api_key.trim().is_empty() {
+                    req = req.bearer_auth(cfg.api_key.trim());
+                }
+                req.send()
+            };
+
+            let (mut payload, applied_thinking) =
+                build_chat_payload(cfg, messages.clone(), use_stream, true);
+            let mut resp = send_raw(&payload).await?;
+            if !resp.status().is_success() {
+                let mut status = resp.status();
+                let mut body = resp.text().await.unwrap_or_default();
+                let mut retried = false;
+
+                if applied_thinking && is_unsupported_thinking_param_error(status, &body) {
+                    let (p, _) = build_chat_payload(cfg, messages.clone(), use_stream, false);
+                    payload = p;
+                    retried = true;
+                }
+                if is_unsupported_temperature_error(status, &body) {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.remove("temperature");
+                    }
+                    retried = true;
+                }
+
+                if retried {
+                    resp = send_raw(&payload).await?;
+                    status = resp.status();
+                    if !status.is_success() {
+                        body = resp.text().await.unwrap_or_default();
+                        if is_unsupported_temperature_error(status, &body)
+                            && payload.get("temperature").is_some()
+                        {
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.remove("temperature");
+                            }
+                            resp = send_raw(&payload).await?;
+                            if !resp.status().is_success() {
+                                let err_status = resp.status();
+                                let err_body = resp.text().await.unwrap_or_default();
+                                return Ok(Err((err_status, err_body)));
+                            }
+                            return Ok(Ok(resp));
+                        }
+                        return Ok(Err((status, body)));
+                    }
+                } else {
+                    return Ok(Err((status, body)));
+                }
+            }
+            Ok::<_, reqwest::Error>(Ok(resp))
         }
-        req.send()
     };
 
-    let mut resp = tokio::select! {
-        res = tokio::time::timeout(std::time::Duration::from_secs(60), send_once(&payload)) => {
+    let mut force_non_stream = false;
+    let resp_opt = tokio::select! {
+        res = tokio::time::timeout(std::time::Duration::from_secs(60), send_with_retries(true)) => {
             match res {
-                Ok(r) => r?,
+                Ok(Ok(Ok(r))) => Some(r),
+                Ok(Ok(Err((status, body)))) => {
+                    if is_unsupported_stream_error(status, &body) {
+                        force_non_stream = true;
+                        None
+                    } else {
+                        let preview: String = body.chars().take(240).collect();
+                        bail!("AI 接口返回错误 ({}): {}", status.as_u16(), preview);
+                    }
+                }
+                Ok(Err(e)) => return Err(e.into()),
                 Err(_) => bail!("AI 接口响应超时（60 秒未收到首包响应）"),
             }
         }
         _ = wait_until_cancelled(&mut cancel_rx, &request_id) => return Ok(()),
     };
-    let mut status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        if applied_thinking && is_unsupported_thinking_param_error(status, &body) {
-            let (fallback_payload, _) = build_chat_payload(&cfg, messages, true, false);
-            resp = tokio::select! {
-                res = tokio::time::timeout(std::time::Duration::from_secs(60), send_once(&fallback_payload)) => {
+
+    let mut full_text = String::new();
+    let mut saw_reasoning = false;
+    let mut sse_error: Option<String> = None;
+
+    if let Some(resp) = resp_opt {
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if content_type.contains("application/json") && !content_type.contains("text/event-stream") {
+            let body = tokio::select! {
+                res = tokio::time::timeout(std::time::Duration::from_secs(90), resp.text()) => {
                     match res {
-                        Ok(r) => r?,
-                        Err(_) => bail!("AI 接口响应超时（60 秒未收到首包响应）"),
+                        Ok(t) => t?,
+                        Err(_) => bail!("读取 AI 响应超时"),
                     }
                 }
                 _ = wait_until_cancelled(&mut cancel_rx, &request_id) => return Ok(()),
             };
-            status = resp.status();
-            if !status.is_success() {
-                let retry_body = resp.text().await.unwrap_or_default();
-                let preview: String = retry_body.chars().take(240).collect();
-                bail!("AI 接口返回错误 ({}): {}", status.as_u16(), preview);
+            if let Some(content) = parse_non_stream_content(&body) {
+                full_text = content;
+            } else if body.contains("data:") {
+                for line in body.lines() {
+                    match process_sse_line(&app, &request_id, line.trim(), &mut full_text, &mut saw_reasoning) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(msg) => {
+                            sse_error = Some(msg);
+                            break;
+                        }
+                    }
+                }
+            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                if let Some(err_msg) = extract_api_error_value(&v) {
+                    bail!("AI 接口返回错误: {}", err_msg);
+                }
             }
         } else {
-            let preview: String = body.chars().take(240).collect();
-            bail!("AI 接口返回错误 ({}): {}", status.as_u16(), preview);
+            let mut stream = resp.bytes_stream();
+            let mut buffer: Vec<u8> = Vec::new();
+            let mut raw_fallback: Vec<u8> = Vec::new();
+            let mut saw_sse_data = false;
+            let mut cancelled = false;
+
+            'stream: loop {
+                let next_item = tokio::select! {
+                    item = tokio::time::timeout(std::time::Duration::from_secs(90), stream.next()) => {
+                        match item {
+                            Ok(v) => v,
+                            Err(_) => bail!("AI 流式输出超时（超过 90 秒未收到新内容）"),
+                        }
+                    }
+                    _ = wait_until_cancelled(&mut cancel_rx, &request_id) => {
+                        cancelled = true;
+                        break 'stream;
+                    }
+                };
+
+                let Some(chunk_res) = next_item else {
+                    break 'stream;
+                };
+                let chunk = chunk_res?;
+                if !saw_sse_data && raw_fallback.len() < 512 * 1024 {
+                    let take = (512 * 1024 - raw_fallback.len()).min(chunk.len());
+                    raw_fallback.extend_from_slice(&chunk[..take]);
+                }
+                buffer.extend_from_slice(&chunk);
+
+                while let Some(line_end) = buffer.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = buffer.drain(..=line_end).collect();
+                    let line_cow = String::from_utf8_lossy(&line_bytes);
+                    let trimmed_line = line_cow.trim();
+                    if trimmed_line.starts_with("data:") {
+                        saw_sse_data = true;
+                    }
+                    match process_sse_line(&app, &request_id, trimmed_line, &mut full_text, &mut saw_reasoning) {
+                        Ok(true) => break 'stream,
+                        Ok(false) => {}
+                        Err(msg) => {
+                            sse_error = Some(msg);
+                            break 'stream;
+                        }
+                    }
+                }
+            }
+
+            if cancelled {
+                return Ok(());
+            }
+
+            if sse_error.is_none() && !buffer.is_empty() {
+                let line_cow = String::from_utf8_lossy(&buffer);
+                let trimmed_tail = line_cow.trim();
+                if trimmed_tail.starts_with("data:") {
+                    saw_sse_data = true;
+                }
+                match process_sse_line(&app, &request_id, trimmed_tail, &mut full_text, &mut saw_reasoning) {
+                    Ok(_) => {}
+                    Err(msg) => sse_error = Some(msg),
+                }
+            }
+
+            if sse_error.is_none() && full_text.trim().is_empty() && !saw_sse_data && !raw_fallback.is_empty() {
+                let raw_str = String::from_utf8_lossy(&raw_fallback);
+                if let Some(content) = parse_non_stream_content(raw_str.trim()) {
+                    full_text = content;
+                } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_str.trim()) {
+                    if let Some(err_msg) = extract_api_error_value(&v) {
+                        bail!("AI 接口返回错误: {}", err_msg);
+                    }
+                }
+            }
         }
     }
 
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    if let Some(err_msg) = sse_error {
+        if full_text.trim().is_empty() {
+            bail!("AI 接口返回错误: {}", err_msg);
+        }
+    }
 
-    let mut full_text = String::new();
-
-    if content_type.contains("application/json") && !content_type.contains("text/event-stream") {
-        // Fallback for OpenAI-compatible endpoints that ignore `stream: true` and return plain JSON
+    // Automatic non-streaming fallback if streaming returned empty content or rejected `stream: true`
+    if (force_non_stream || full_text.trim().is_empty()) && !saw_reasoning {
+        let non_stream_resp = tokio::select! {
+            res = tokio::time::timeout(std::time::Duration::from_secs(60), send_with_retries(false)) => {
+                match res {
+                    Ok(Ok(Ok(r))) => r,
+                    Ok(Ok(Err((status, body)))) => {
+                        let preview: String = body.chars().take(240).collect();
+                        bail!("AI 接口返回错误 ({}): {}", status.as_u16(), preview);
+                    }
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) => bail!("AI 接口响应超时（60 秒未收到响应）"),
+                }
+            }
+            _ = wait_until_cancelled(&mut cancel_rx, &request_id) => return Ok(()),
+        };
         let body = tokio::select! {
-            res = tokio::time::timeout(std::time::Duration::from_secs(90), resp.text()) => {
+            res = tokio::time::timeout(std::time::Duration::from_secs(90), non_stream_resp.text()) => {
                 match res {
                     Ok(t) => t?,
                     Err(_) => bail!("读取 AI 响应超时"),
@@ -344,61 +601,25 @@ pub async fn stream_ai_explanation(
         };
         if let Some(content) = parse_non_stream_content(&body) {
             full_text = content;
-        } else {
-            bail!("AI 接口返回了无法解析的 JSON 响应");
-        }
-    } else {
-        let mut stream = resp.bytes_stream();
-        let mut buffer: Vec<u8> = Vec::new();
-        let mut cancelled = false;
-
-        'stream: loop {
-            let next_item = tokio::select! {
-                item = tokio::time::timeout(std::time::Duration::from_secs(90), stream.next()) => {
-                    match item {
-                        Ok(v) => v,
-                        Err(_) => bail!("AI 流式输出超时（超过 90 秒未收到新内容）"),
-                    }
-                }
-                _ = wait_until_cancelled(&mut cancel_rx, &request_id) => {
-                    cancelled = true;
-                    break 'stream;
-                }
-            };
-
-            let Some(chunk_res) = next_item else {
-                break 'stream;
-            };
-            let chunk = chunk_res?;
-            buffer.extend_from_slice(&chunk);
-
-            while let Some(line_end) = buffer.iter().position(|&b| b == b'\n') {
-                let line_bytes: Vec<u8> = buffer.drain(..=line_end).collect();
-                let line_cow = String::from_utf8_lossy(&line_bytes);
-                if process_sse_line(&app, &request_id, line_cow.trim(), &mut full_text) {
-                    break 'stream;
+        } else if body.contains("data:") {
+            for line in body.lines() {
+                match process_sse_line(&app, &request_id, line.trim(), &mut full_text, &mut saw_reasoning) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(msg) => bail!("AI 接口返回错误: {}", msg),
                 }
             }
-        }
-
-        if cancelled {
-            return Ok(());
-        }
-
-        // Flush any trailing SSE line without a terminating newline (or fallback JSON body)
-        if !buffer.is_empty() {
-            let line_cow = String::from_utf8_lossy(&buffer);
-            let trimmed_tail = line_cow.trim();
-            let _ = process_sse_line(&app, &request_id, trimmed_tail, &mut full_text);
-            if full_text.is_empty() {
-                if let Some(content) = parse_non_stream_content(trimmed_tail) {
-                    full_text = content;
-                }
+        } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Some(err_msg) = extract_api_error_value(&v) {
+                bail!("AI 接口返回错误: {}", err_msg);
             }
         }
     }
 
     if full_text.trim().is_empty() {
+        if saw_reasoning {
+            bail!("模型仅返回了思考过程而未生成正文（请开启「关闭模型思考」或更换模型）");
+        }
         bail!("AI 未返回有效内容，请检查模型名称与接口配置");
     }
 
@@ -429,17 +650,27 @@ async fn wait_until_cancelled(rx: &mut tokio::sync::watch::Receiver<String>, req
     }
 }
 
-/// Process a single trimmed SSE line. Returns `true` when `[DONE]` is received.
-fn process_sse_line(app: &AppHandle, request_id: &str, line: &str, full_text: &mut String) -> bool {
+/// Process a single trimmed SSE line. Returns `Ok(true)` when `[DONE]` is received.
+fn process_sse_line(
+    app: &AppHandle,
+    request_id: &str,
+    line: &str,
+    full_text: &mut String,
+    saw_reasoning: &mut bool,
+) -> std::result::Result<bool, String> {
     if line.is_empty() || line.starts_with(':') {
-        return false;
+        return Ok(false);
     }
     if let Some(data) = line.strip_prefix("data:") {
         let data = data.trim();
         if data == "[DONE]" {
-            return true;
+            return Ok(true);
         }
-        if let Some(delta) = parse_sse_delta(data) {
+        let (delta_opt, reasoning_flag) = parse_sse_delta_result(data)?;
+        if reasoning_flag {
+            *saw_reasoning = true;
+        }
+        if let Some(delta) = delta_opt {
             if !delta.is_empty() {
                 full_text.push_str(&delta);
                 let _ = app.emit(
@@ -452,25 +683,34 @@ fn process_sse_line(app: &AppHandle, request_id: &str, line: &str, full_text: &m
             }
         }
     }
-    false
+    Ok(false)
 }
 
+#[cfg(test)]
 fn parse_sse_delta(data: &str) -> Option<String> {
-    let parsed = serde_json::from_str::<SsePayload>(data).ok()?;
-    let choice = parsed.choices?.into_iter().next()?;
-    choice
-        .delta
-        .and_then(|d| d.content)
-        .or_else(|| choice.message.and_then(|m| m.content))
+    parse_sse_delta_result(data).ok().and_then(|(d, _)| d)
 }
 
 fn parse_non_stream_content(body: &str) -> Option<String> {
-    let parsed = serde_json::from_str::<SsePayload>(body).ok()?;
-    let choice = parsed.choices?.into_iter().next()?;
-    choice
-        .message
-        .and_then(|m| m.content)
-        .or_else(|| choice.delta.and_then(|d| d.content))
+    let v = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    if let Some(choice) = v
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+    {
+        return choice
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(extract_content_string)
+            .or_else(|| {
+                choice
+                    .get("delta")
+                    .and_then(|d| d.get("content"))
+                    .and_then(extract_content_string)
+            })
+            .or_else(|| choice.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()));
+    }
+    v.get("output_text").and_then(extract_content_string)
 }
 
 /// Quick connectivity test for OpenAI-compatible API settings.
@@ -670,5 +910,25 @@ mod tests {
             make_ai_cache_key("hello", "gpt-5", "sys", false),
             make_ai_cache_key("hello", "gpt-5", "sys", true),
         );
+    }
+
+    #[test]
+    fn test_parse_sse_flexible_variants_and_errors() {
+        // Array content parts in delta
+        let parts_chunk = r#"{"choices":[{"delta":{"content":[{"type":"text","text":"Part1"},{"type":"text","text":"Part2"}]}}]}"#;
+        let (delta, reasoning) = parse_sse_delta_result(parts_chunk).unwrap();
+        assert_eq!(delta.as_deref(), Some("Part1Part2"));
+        assert!(!reasoning);
+
+        // Reasoning-only delta
+        let reason_chunk = r#"{"choices":[{"delta":{"reasoning_content":"thinking...","content":null}}]}"#;
+        let (delta, reasoning) = parse_sse_delta_result(reason_chunk).unwrap();
+        assert!(delta.is_none());
+        assert!(reasoning);
+
+        // Error frame inside SSE
+        let err_chunk = r#"{"error":{"message":"Invalid model id"}}"#;
+        let err = parse_sse_delta_result(err_chunk).unwrap_err();
+        assert_eq!(err, "Invalid model id");
     }
 }

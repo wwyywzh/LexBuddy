@@ -54,7 +54,9 @@ pub fn build_streaming_http_client(
     connect_timeout: Duration,
     user_agent: Option<String>,
 ) -> Result<reqwest::Client> {
-    let builder = reqwest::Client::builder().connect_timeout(connect_timeout);
+    let builder = reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .pool_idle_timeout(Duration::from_secs(15));
     let builder = apply_proxy_config(builder, net, enable_proxy_for_caller, user_agent)?;
     builder.build().context("创建流式 HTTP 客户端失败")
 }

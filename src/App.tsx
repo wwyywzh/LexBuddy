@@ -332,14 +332,16 @@ export default function App() {
 
       // Reset & cancel any in-flight AI stream for previous query
       activeAiReqRef.current = "";
-      api.cancelAiStream().catch(() => {});
       setAiContent("");
       setAiError(null);
       setAiFromCache(false);
       setAiLoading(false);
 
       try {
-        const defs = await api.lookupWord(cleaned);
+        const [defs] = await Promise.all([
+          api.lookupWord(cleaned),
+          api.cancelAiStream().catch(() => {}),
+        ]);
         if (seq !== lookupSeqRef.current) return;
         setDefinitions(defs);
         const hist = await api.getHistory(50);
