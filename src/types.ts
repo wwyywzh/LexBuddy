@@ -129,13 +129,9 @@ export interface AiChunkEvent {
   delta: string;
 }
 
-export interface AiDoneEvent {
+export interface AiAskResult {
   request_id: string;
   full_text: string;
   from_cache: boolean;
-}
-
-export interface AiErrorEvent {
-  request_id: string;
-  message: string;
+  cancelled: boolean;
 }

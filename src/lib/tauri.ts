@@ -1,5 +1,7 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
+  AiAskResult,
+  AiChunkEvent,
   AiConfig,
   AppConfig,
   DefinitionResult,
@@ -56,8 +58,27 @@ export const api = {
   importVocabFile: (path: string) =>
     invoke<VocabImportResult>("import_vocab_file", { path }),
 
-  askAiStream: (requestId: string, query: string, bypassCache = false) =>
-    invoke<void>("ask_ai_stream", { requestId, query, bypassCache }),
+  askAiStream: (
+    requestId: string,
+    query: string,
+    bypassCache = false,
+    onDelta?: (delta: string) => void,
+  ) => {
+    const onChunk = new Channel<AiChunkEvent>();
+    if (onDelta) {
+      onChunk.onmessage = (msg) => {
+        if (msg.request_id === requestId && msg.delta) {
+          onDelta(msg.delta);
+        }
+      };
+    }
+    return invoke<AiAskResult>("ask_ai_stream", {
+      requestId,
+      query,
+      bypassCache,
+      onChunk,
+    });
+  },
   cancelAiStream: () => invoke<void>("cancel_ai_stream"),
   testAiConfig: (aiConfig: AiConfig, networkConfig?: NetworkConfig) =>
     invoke<string>("test_ai_config", { aiConfig, networkConfig }),

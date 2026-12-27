@@ -4,7 +4,6 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter};
 
 use crate::config::{AiConfig, NetworkConfig};
 use crate::db::Database;
@@ -17,16 +16,11 @@ pub struct AiChunkEvent {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct AiDoneEvent {
+pub struct AiAskResult {
     pub request_id: String,
     pub full_text: String,
     pub from_cache: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AiErrorEvent {
-    pub request_id: String,
-    pub message: String,
+    pub cancelled: bool,
 }
 
 fn extract_content_string(val: &serde_json::Value) -> Option<String> {
@@ -243,21 +237,9 @@ pub fn build_chat_payload(
     (payload, applied_thinking)
 }
 
-fn is_unsupported_thinking_param_error(status: reqwest::StatusCode, body: &str) -> bool {
+fn is_unsupported_thinking_param_error(status: reqwest::StatusCode, _body: &str) -> bool {
     let code = status.as_u16();
-    if code != 400 && code != 422 {
-        return false;
-    }
-    let lower = body.to_ascii_lowercase();
-    lower.contains("unknown")
-        || lower.contains("unrecognized")
-        || lower.contains("unexpected")
-        || lower.contains("extra_forbidden")
-        || lower.contains("enable_thinking")
-        || lower.contains("reasoning_effort")
-        || lower.contains("thinking")
-        || lower.contains("think")
-        || lower.contains("reasoning")
+    code == 400 || code == 422
 }
 
 fn is_unsupported_temperature_error(status: reqwest::StatusCode, body: &str) -> bool {
@@ -294,8 +276,7 @@ pub fn make_ai_cache_key(
     hex::encode(hasher.finalize())
 }
 
-pub async fn stream_ai_explanation(
-    app: AppHandle,
+pub async fn stream_ai_explanation<F>(
     db: Arc<Database>,
     cfg: AiConfig,
     net: NetworkConfig,
@@ -304,11 +285,22 @@ pub async fn stream_ai_explanation(
     query: String,
     bypass_cache: bool,
     mut cancel_rx: tokio::sync::watch::Receiver<String>,
-) -> Result<()> {
+    mut on_delta: F,
+) -> Result<AiAskResult>
+where
+    F: FnMut(String) + Send,
+{
     let trimmed = query.trim().to_string();
     if trimmed.is_empty() {
         bail!("查询内容不能为空");
     }
+
+    let cancelled_result = |req_id: String| AiAskResult {
+        request_id: req_id,
+        full_text: String::new(),
+        from_cache: false,
+        cancelled: true,
+    };
 
     let cache_key = make_ai_cache_key(
         &trimmed,
@@ -319,17 +311,14 @@ pub async fn stream_ai_explanation(
     if cfg.cache_enabled && !bypass_cache {
         if let Some(cached) = db.get_ai_cache(&cache_key) {
             if *cancel_rx.borrow() != request_id {
-                return Ok(());
+                return Ok(cancelled_result(request_id));
             }
-            let _ = app.emit(
-                "ai://done",
-                AiDoneEvent {
-                    request_id,
-                    full_text: cached,
-                    from_cache: true,
-                },
-            );
-            return Ok(());
+            return Ok(AiAskResult {
+                request_id,
+                full_text: cached,
+                from_cache: true,
+                cancelled: false,
+            });
         }
     }
 
@@ -447,7 +436,7 @@ pub async fn stream_ai_explanation(
                 Err(_) => bail!("AI 接口响应超时（60 秒未收到首包响应）"),
             }
         }
-        _ = wait_until_cancelled(&mut cancel_rx, &request_id) => return Ok(()),
+        _ = wait_until_cancelled(&mut cancel_rx, &request_id) => return Ok(cancelled_result(request_id)),
     };
 
     let mut full_text = String::new();
@@ -470,13 +459,13 @@ pub async fn stream_ai_explanation(
                         Err(_) => bail!("读取 AI 响应超时"),
                     }
                 }
-                _ = wait_until_cancelled(&mut cancel_rx, &request_id) => return Ok(()),
+                _ = wait_until_cancelled(&mut cancel_rx, &request_id) => return Ok(cancelled_result(request_id)),
             };
             if let Some(content) = parse_non_stream_content(&body) {
                 full_text = content;
             } else if body.contains("data:") {
                 for line in body.lines() {
-                    match process_sse_line(&app, &request_id, line.trim(), &mut full_text, &mut saw_reasoning) {
+                    match process_sse_line(line.trim(), &mut full_text, &mut saw_reasoning, &mut on_delta) {
                         Ok(true) => break,
                         Ok(false) => {}
                         Err(msg) => {
@@ -528,7 +517,7 @@ pub async fn stream_ai_explanation(
                     if trimmed_line.starts_with("data:") {
                         saw_sse_data = true;
                     }
-                    match process_sse_line(&app, &request_id, trimmed_line, &mut full_text, &mut saw_reasoning) {
+                    match process_sse_line(trimmed_line, &mut full_text, &mut saw_reasoning, &mut on_delta) {
                         Ok(true) => break 'stream,
                         Ok(false) => {}
                         Err(msg) => {
@@ -540,7 +529,7 @@ pub async fn stream_ai_explanation(
             }
 
             if cancelled {
-                return Ok(());
+                return Ok(cancelled_result(request_id));
             }
 
             if sse_error.is_none() && !buffer.is_empty() {
@@ -549,7 +538,7 @@ pub async fn stream_ai_explanation(
                 if trimmed_tail.starts_with("data:") {
                     saw_sse_data = true;
                 }
-                match process_sse_line(&app, &request_id, trimmed_tail, &mut full_text, &mut saw_reasoning) {
+                match process_sse_line(trimmed_tail, &mut full_text, &mut saw_reasoning, &mut on_delta) {
                     Ok(_) => {}
                     Err(msg) => sse_error = Some(msg),
                 }
@@ -588,7 +577,7 @@ pub async fn stream_ai_explanation(
                     Err(_) => bail!("AI 接口响应超时（60 秒未收到响应）"),
                 }
             }
-            _ = wait_until_cancelled(&mut cancel_rx, &request_id) => return Ok(()),
+            _ = wait_until_cancelled(&mut cancel_rx, &request_id) => return Ok(cancelled_result(request_id)),
         };
         let body = tokio::select! {
             res = tokio::time::timeout(std::time::Duration::from_secs(90), non_stream_resp.text()) => {
@@ -597,13 +586,13 @@ pub async fn stream_ai_explanation(
                     Err(_) => bail!("读取 AI 响应超时"),
                 }
             }
-            _ = wait_until_cancelled(&mut cancel_rx, &request_id) => return Ok(()),
+            _ = wait_until_cancelled(&mut cancel_rx, &request_id) => return Ok(cancelled_result(request_id)),
         };
         if let Some(content) = parse_non_stream_content(&body) {
             full_text = content;
         } else if body.contains("data:") {
             for line in body.lines() {
-                match process_sse_line(&app, &request_id, line.trim(), &mut full_text, &mut saw_reasoning) {
+                match process_sse_line(line.trim(), &mut full_text, &mut saw_reasoning, &mut on_delta) {
                     Ok(true) => break,
                     Ok(false) => {}
                     Err(msg) => bail!("AI 接口返回错误: {}", msg),
@@ -627,16 +616,12 @@ pub async fn stream_ai_explanation(
         let _ = db.put_ai_cache(&cache_key, &trimmed, &cfg.model, &full_text);
     }
 
-    let _ = app.emit(
-        "ai://done",
-        AiDoneEvent {
-            request_id,
-            full_text,
-            from_cache: false,
-        },
-    );
-
-    Ok(())
+    Ok(AiAskResult {
+        request_id,
+        full_text,
+        from_cache: false,
+        cancelled: false,
+    })
 }
 
 async fn wait_until_cancelled(rx: &mut tokio::sync::watch::Receiver<String>, request_id: &str) {
@@ -651,12 +636,11 @@ async fn wait_until_cancelled(rx: &mut tokio::sync::watch::Receiver<String>, req
 }
 
 /// Process a single trimmed SSE line. Returns `Ok(true)` when `[DONE]` is received.
-fn process_sse_line(
-    app: &AppHandle,
-    request_id: &str,
+fn process_sse_line<F: FnMut(String)>(
     line: &str,
     full_text: &mut String,
     saw_reasoning: &mut bool,
+    on_delta: &mut F,
 ) -> std::result::Result<bool, String> {
     if line.is_empty() || line.starts_with(':') {
         return Ok(false);
@@ -673,13 +657,7 @@ fn process_sse_line(
         if let Some(delta) = delta_opt {
             if !delta.is_empty() {
                 full_text.push_str(&delta);
-                let _ = app.emit(
-                    "ai://chunk",
-                    AiChunkEvent {
-                        request_id: request_id.to_string(),
-                        delta,
-                    },
-                );
+                on_delta(delta);
             }
         }
     }
@@ -761,25 +739,37 @@ pub async fn test_ai_connection(cfg: &AiConfig, net: &NetworkConfig) -> Result<S
     };
 
     let resp = send_test(&payload).await?;
-    let status = resp.status();
+    let mut status = resp.status();
+    let mut body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
         if applied_thinking && is_unsupported_thinking_param_error(status, &body) {
             let fallback_payload = json!({
                 "model": model,
                 "messages": messages,
             });
             let retry_resp = send_test(&fallback_payload).await?;
-            let retry_status = retry_resp.status();
-            if !retry_status.is_success() {
-                let retry_body = retry_resp.text().await.unwrap_or_default();
-                let preview: String = retry_body.chars().take(200).collect();
-                bail!("连接失败 ({}): {}", retry_status.as_u16(), preview);
+            status = retry_resp.status();
+            body = retry_resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                let preview: String = body.chars().take(200).collect();
+                bail!("连接失败 ({}): {}", status.as_u16(), preview);
             }
-            return Ok(format!("连接成功 ({} · {})", retry_status.as_u16(), model));
+        } else {
+            let preview: String = body.chars().take(200).collect();
+            bail!("连接失败 ({}): {}", status.as_u16(), preview);
         }
-        let preview: String = body.chars().take(200).collect();
-        bail!("连接失败 ({}): {}", status.as_u16(), preview);
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+        if let Some(err_msg) = extract_api_error_value(&v) {
+            bail!("接口返回错误: {}", err_msg);
+        }
+        if parse_non_stream_content(&body).is_none() && v.get("choices").is_none() {
+            let preview: String = body.chars().take(160).collect();
+            bail!("接口返回非 OpenAI 标准格式 ({}): {}", status.as_u16(), preview);
+        }
+    } else if !body.trim().is_empty() {
+        let preview: String = body.chars().take(160).collect();
+        bail!("接口返回非 JSON 内容 (HTTP {}，请检查 Base URL 是否包含 /v1): {}", status.as_u16(), preview);
     }
     Ok(format!("连接成功 ({} · {})", status.as_u16(), model))
 }
@@ -930,5 +920,155 @@ mod tests {
         let err_chunk = r#"{"error":{"message":"Invalid model id"}}"#;
         let err = parse_sse_delta_result(err_chunk).unwrap_err();
         assert_eq!(err, "Invalid model id");
+    }
+
+    #[tokio::test]
+    async fn test_stream_and_non_stream_fallback_over_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("lexbuddy_ai_http_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(dir.join("dicts")).unwrap();
+        let db = Arc::new(
+            Database::open(crate::paths::AppPaths {
+                exe_path: dir.join("LexBuddy.exe"),
+                exe_dir: dir.clone(),
+                data_dir: dir.join("data"),
+                webview_dir: dir.join("data/webview2"),
+                local_dicts_dir: dir.join("dicts"),
+                db_path: dir.join("data/lexbuddy.db"),
+                config_path: dir.join("data/config.json"),
+                is_portable: true,
+            })
+            .unwrap(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut content_len = 0usize;
+                    let mut header_end = None;
+                    loop {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                for line in headers.lines() {
+                                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if buf.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let body = header_end
+                        .map(|he| String::from_utf8_lossy(&buf[he..]).into_owned())
+                        .unwrap_or_default();
+
+                    let resp = if body.contains("html-endpoint") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html>Not API</html>".to_string()
+                    } else if body.contains("\"reasoning_effort\"") {
+                        let err = r#"{"error":{"message":"unsupported"}}"#;
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err.len(),
+                            err
+                        )
+                    } else if body.contains("fallback-nonstream") && body.contains("\"stream\":true") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: [DONE]\n\n".to_string()
+                    } else if body.contains("\"stream\":true") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"LexBuddy\"}}]}\n\ndata: [DONE]\n\n".to_string()
+                    } else {
+                        let ok = r#"{"choices":[{"message":{"content":"OK from JSON"}}]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            ok.len(),
+                            ok
+                        )
+                    };
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let net = NetworkConfig {
+            proxy_mode: "direct".to_string(),
+            ..Default::default()
+        };
+
+        // 1. Streaming SSE with 400 thinking-param retry
+        let cfg1 = AiConfig {
+            base_url: format!("http://{}/v1", addr),
+            model: "custom-model".to_string(),
+            disable_thinking: true,
+            cache_enabled: false,
+            ..Default::default()
+        };
+        let (tx1, _) = tokio::sync::watch::channel("req-1".to_string());
+        let mut chunks = Vec::new();
+        let res1 = stream_ai_explanation(
+            db.clone(),
+            cfg1.clone(),
+            net.clone(),
+            None,
+            "req-1".to_string(),
+            "hello".to_string(),
+            true,
+            tx1.subscribe(),
+            |d| chunks.push(d),
+        )
+        .await
+        .unwrap();
+        assert!(!res1.cancelled);
+        assert_eq!(res1.full_text, "Hello LexBuddy");
+        assert_eq!(chunks.join(""), "Hello LexBuddy");
+
+        // 2. Empty SSE stream falls back to non-streaming JSON
+        let (tx2, _) = tokio::sync::watch::channel("req-2".to_string());
+        let res2 = stream_ai_explanation(
+            db,
+            cfg1.clone(),
+            net.clone(),
+            None,
+            "req-2".to_string(),
+            "fallback-nonstream".to_string(),
+            true,
+            tx2.subscribe(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2.full_text, "OK from JSON");
+
+        // 3. test_ai_connection succeeds on valid JSON and rejects HTML 200
+        assert!(test_ai_connection(&cfg1, &net).await.is_ok());
+        let html_cfg = AiConfig {
+            model: "html-endpoint".to_string(),
+            ..cfg1
+        };
+        assert!(test_ai_connection(&html_cfg, &net).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

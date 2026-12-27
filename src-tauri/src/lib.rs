@@ -649,13 +649,13 @@ async fn import_vocab_file(
 }
 
 #[tauri::command]
-fn ask_ai_stream(
-    app: AppHandle,
+async fn ask_ai_stream(
     state: State<'_, AppState>,
     request_id: String,
     query: String,
     bypass_cache: Option<bool>,
-) -> Result<(), String> {
+    on_chunk: tauri::ipc::Channel<ai::AiChunkEvent>,
+) -> Result<ai::AiAskResult, String> {
     let (cfg, net_cfg) = {
         let guard = state.config.lock().unwrap();
         (guard.ai.clone(), guard.network.clone())
@@ -695,31 +695,26 @@ fn ask_ai_stream(
     };
     let db = state.db.clone();
     let bypass = bypass_cache.unwrap_or(false);
+    let req_id_for_chunk = request_id.clone();
 
-    tauri::async_runtime::spawn(async move {
-        if let Err(e) = ai::stream_ai_explanation(
-            app.clone(),
-            db,
-            cfg,
-            net_cfg,
-            cached_client,
-            request_id.clone(),
-            query,
-            bypass,
-            cancel_rx,
-        )
-        .await
-        {
-            let _ = app.emit(
-                "ai://error",
-                ai::AiErrorEvent {
-                    request_id,
-                    message: e.to_string(),
-                },
-            );
-        }
-    });
-    Ok(())
+    ai::stream_ai_explanation(
+        db,
+        cfg,
+        net_cfg,
+        cached_client,
+        request_id,
+        query,
+        bypass,
+        cancel_rx,
+        move |delta| {
+            let _ = on_chunk.send(ai::AiChunkEvent {
+                request_id: req_id_for_chunk.clone(),
+                delta,
+            });
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -933,8 +928,38 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
                 if should_start_minimized {
                     let _ = win.hide();
                 } else {
+                    if initial_mode == "workspace" {
+                        let _ = win.center();
+                    }
+                    let _ = win.unminimize();
                     let _ = win.show();
                     let _ = win.set_focus();
+                    // Ensure window becomes visible after the Win32 event loop & WebView2 finish initializing
+                    let app_handle_show = app.handle().clone();
+                    let _ = app.handle().run_on_main_thread(move || {
+                        if let Some(w) = app_handle_show.get_webview_window("main") {
+                            let _ = w.unminimize();
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    });
+                    let app_handle_delay = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let not_hidden = app_handle_delay
+                            .try_state::<AppState>()
+                            .map(|s| s.hidden_since.lock().unwrap().is_none())
+                            .unwrap_or(false);
+                        if not_hidden {
+                            if let Some(w) = app_handle_delay.get_webview_window("main") {
+                                if !w.is_visible().unwrap_or(false) {
+                                    let _ = w.unminimize();
+                                    let _ = w.show();
+                                    let _ = w.set_focus();
+                                }
+                            }
+                        }
+                    });
                 }
             }
 

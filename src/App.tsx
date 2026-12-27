@@ -25,9 +25,6 @@ import { MdxSandbox } from "./components/MdxSandbox";
 import { SettingsView, type SettingsSection } from "./components/SettingsView";
 import { api } from "./lib/tauri";
 import type {
-  AiChunkEvent,
-  AiDoneEvent,
-  AiErrorEvent,
   AppConfig,
   DefinitionResult,
   DictionaryInfo,
@@ -219,30 +216,6 @@ export default function App() {
       }),
     );
 
-    unlisteners.push(
-      listen<AiChunkEvent>("ai://chunk", (e) => {
-        if (e.payload.request_id !== activeAiReqRef.current) return;
-        setAiContent((prev) => prev + e.payload.delta);
-      }),
-    );
-
-    unlisteners.push(
-      listen<AiDoneEvent>("ai://done", (e) => {
-        if (e.payload.request_id !== activeAiReqRef.current) return;
-        setAiContent(e.payload.full_text);
-        setAiFromCache(e.payload.from_cache);
-        setAiLoading(false);
-      }),
-    );
-
-    unlisteners.push(
-      listen<AiErrorEvent>("ai://error", (e) => {
-        if (e.payload.request_id !== activeAiReqRef.current) return;
-        setAiError(e.payload.message);
-        setAiLoading(false);
-      }),
-    );
-
     return () => {
       unlisteners.forEach((p) => p.then((fn) => fn()));
     };
@@ -311,11 +284,24 @@ export default function App() {
       setAiError(null);
       setAiFromCache(false);
       setAiLoading(true);
-      api.askAiStream(reqId, cleaned, bypassCache).catch((err) => {
-        if (activeAiReqRef.current !== reqId) return;
-        setAiError(String(err));
-        setAiLoading(false);
-      });
+      api
+        .askAiStream(reqId, cleaned, bypassCache, (delta) => {
+          if (activeAiReqRef.current !== reqId) return;
+          setAiContent((prev) => prev + delta);
+        })
+        .then((res) => {
+          if (activeAiReqRef.current !== reqId) return;
+          if (!res.cancelled) {
+            setAiContent(res.full_text);
+            setAiFromCache(res.from_cache);
+            setAiLoading(false);
+          }
+        })
+        .catch((err) => {
+          if (activeAiReqRef.current !== reqId) return;
+          setAiError(String(err));
+          setAiLoading(false);
+        });
     },
     [],
   );

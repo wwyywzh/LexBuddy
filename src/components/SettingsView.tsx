@@ -221,7 +221,12 @@ export function SettingsView({
     setAiTestMsg(null);
     try {
       const msg = await api.testAiConfig(draft.ai, draft.network);
-      setAiTestMsg({ ok: true, msg });
+      const hint =
+        JSON.stringify(draft.ai) !== JSON.stringify(config.ai) ||
+        JSON.stringify(draft.network) !== JSON.stringify(config.network)
+          ? "（记得点击右上角「保存设置 *」使其生效）"
+          : "";
+      setAiTestMsg({ ok: true, msg: `${msg}${hint}` });
     } catch (e) {
       setAiTestMsg({ ok: false, msg: String(e) });
     } finally {
