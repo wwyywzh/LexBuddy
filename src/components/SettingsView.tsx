@@ -63,8 +63,6 @@ const AI_PRESETS = [
   { name: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
   { name: "DeepSeek", base_url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
   { name: "OpenRouter", base_url: "https://openrouter.ai/api/v1", model: "openai/gpt-4o-mini" },
-  { name: "硅基流动", base_url: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct" },
-  { name: "本地 Ollama", base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b" },
 ];
 
 const PROXY_PRESETS = [
@@ -119,6 +117,7 @@ export function SettingsView({
       prev.sleep_after_minutes === config.sleep_after_minutes &&
       prev.start_minimized === config.start_minimized &&
       prev.auto_start === config.auto_start &&
+      prev.disable_mini_mode === config.disable_mini_mode &&
       prev.mini_max_dicts === config.mini_max_dicts &&
       JSON.stringify(prev.network) === JSON.stringify(config.network) &&
       JSON.stringify(prev.ai) === JSON.stringify(config.ai) &&
@@ -462,7 +461,7 @@ export function SettingsView({
                   </div>
                 </div>
 
-                <div className="space-y-1">
+                <div className={`space-y-1 ${draft.disable_mini_mode ? "opacity-45" : ""}`}>
                   <div
                     className="text-[11px]"
                     style={{ color: "var(--text-secondary)" }}
@@ -482,8 +481,9 @@ export function SettingsView({
                         <button
                           key={opt.value}
                           type="button"
+                          disabled={draft.disable_mini_mode}
                           onClick={() => setDraft({ ...draft, mini_max_dicts: opt.value })}
-                          className="py-1 px-1.5 rounded-lg border text-center cursor-pointer transition-all font-medium text-[11px]"
+                          className="py-1 px-1.5 rounded-lg border text-center cursor-pointer disabled:cursor-not-allowed transition-all font-medium text-[11px]"
                           style={{
                             background: active ? "var(--accent-soft)" : "var(--bg-app)",
                             borderColor: active ? "var(--accent)" : "var(--border-subtle)",
@@ -516,16 +516,17 @@ export function SettingsView({
                   </select>
                 </label>
 
-                <label className="space-y-1 block">
+                <label className={`space-y-1 block ${draft.disable_mini_mode ? "opacity-45" : ""}`}>
                   <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
                     默认唤起形态
                   </span>
                   <select
-                    value={draft.default_window_mode}
+                    disabled={draft.disable_mini_mode}
+                    value={draft.disable_mini_mode ? "workspace" : draft.default_window_mode}
                     onChange={(e) =>
                       setDraft({ ...draft, default_window_mode: e.target.value })
                     }
-                    className={compactInputCls}
+                    className={`${compactInputCls} disabled:cursor-not-allowed`}
                     style={inputStyle}
                   >
                     <option value="mini">迷你悬浮卡片</option>
@@ -533,6 +534,24 @@ export function SettingsView({
                   </select>
                 </label>
               </div>
+
+              <label className="flex items-center gap-2 cursor-pointer pt-0.5 text-[11px]">
+                <input
+                  type="checkbox"
+                  checked={draft.disable_mini_mode}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      disable_mini_mode: e.target.checked,
+                      default_window_mode: e.target.checked
+                        ? "workspace"
+                        : draft.default_window_mode,
+                    })
+                  }
+                  className="accent-blue-600"
+                />
+                <span>禁用迷你模式（始终使用完整工作台，隐藏右上角切换按钮）</span>
+              </label>
             </div>
 
             {/* Tray & Shortcut Behavior */}
@@ -721,7 +740,7 @@ export function SettingsView({
                     }
                     className="accent-blue-600"
                   />
-                  <span>应用于 OpenAI Compatible API 请求（若使用本地 Ollama 可关闭此项）</span>
+                  <span>应用于 OpenAI Compatible API 请求（若使用本地或内网接口可关闭此项）</span>
                 </label>
 
                 <label className="flex items-center gap-2.5 cursor-pointer">
@@ -854,7 +873,7 @@ export function SettingsView({
               </div>
 
               <label className="space-y-1 block">
-                <span style={{ color: "var(--text-secondary)" }}>API Key（本地 Ollama 可留空）</span>
+                <span style={{ color: "var(--text-secondary)" }}>API Key</span>
                 <div className="relative">
                   <input
                     type={showKey ? "text" : "password"}
@@ -937,39 +956,58 @@ export function SettingsView({
                 />
               </label>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <label className="inline-flex items-center gap-2 cursor-pointer">
+              <div className="space-y-2 pt-1">
+                <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={draft.ai.cache_enabled}
+                    checked={draft.ai.disable_thinking}
                     onChange={(e) =>
                       setDraft({
                         ...draft,
-                        ai: { ...draft.ai, cache_enabled: e.target.checked },
+                        ai: { ...draft.ai, disable_thinking: e.target.checked },
                       })
                     }
                     className="accent-blue-600"
                   />
-                  <span>将 AI 释义缓存到本地 SQLite（重复查词零耗费）</span>
+                  <span>
+                    关闭模型思考（对支持非思考模式的模型禁用思维链，加快首字与整体响应速度）
+                  </span>
                 </label>
 
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={handleClearAiCache}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg cursor-pointer"
-                    style={{ background: "var(--bg-tag)", color: "var(--text-secondary)" }}
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    清空缓存
-                  </button>
-                  <button
-                    onClick={handleTestAi}
-                    disabled={testingAi}
-                    className="px-3 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
-                    style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
-                  >
-                    {testingAi ? "测试中..." : "测试连接"}
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={draft.ai.cache_enabled}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          ai: { ...draft.ai, cache_enabled: e.target.checked },
+                        })
+                      }
+                      className="accent-blue-600"
+                    />
+                    <span>将 AI 释义缓存到本地 SQLite（重复查词零耗费）</span>
+                  </label>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={handleClearAiCache}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg cursor-pointer"
+                      style={{ background: "var(--bg-tag)", color: "var(--text-secondary)" }}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      清空缓存
+                    </button>
+                    <button
+                      onClick={handleTestAi}
+                      disabled={testingAi}
+                      className="px-3 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+                      style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+                    >
+                      {testingAi ? "测试中..." : "测试连接"}
+                    </button>
+                  </div>
                 </div>
               </div>
 

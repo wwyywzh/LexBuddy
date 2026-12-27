@@ -7,6 +7,7 @@ export interface AiConfig {
   system_prompt: string;
   temperature: number;
   cache_enabled: boolean;
+  disable_thinking: boolean;
 }
 
 export interface UpdaterConfig {
@@ -35,6 +36,7 @@ export interface AppConfig {
   auto_start: boolean;
   default_window_mode: "mini" | "workspace" | string;
   always_on_top: boolean;
+  disable_mini_mode: boolean;
   mini_max_dicts: number;
   network: NetworkConfig;
   ai: AiConfig;

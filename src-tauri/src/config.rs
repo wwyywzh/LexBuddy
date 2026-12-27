@@ -14,6 +14,7 @@ pub struct AiConfig {
     pub system_prompt: String,
     pub temperature: f32,
     pub cache_enabled: bool,
+    pub disable_thinking: bool,
 }
 
 impl Default for AiConfig {
@@ -27,6 +28,7 @@ impl Default for AiConfig {
             system_prompt: "你是专业且简洁的双语词典助手。若用户输入单个词或短语，请按以下简洁结构输出 Markdown：\n1. **核心释义**（按词性分条，中英对照）\n2. **地道例句**（2 句带中文翻译）\n3. **常见搭配 / 近义辨析**（简明扼要）\n若用户输入完整句子或段落，请给出自然流畅的中文翻译，并简要拆解其中的关键词汇与语法结构。".to_string(),
             temperature: 0.3,
             cache_enabled: true,
+            disable_thinking: false,
         }
     }
 }
@@ -90,6 +92,8 @@ pub struct AppConfig {
     /// "mini" | "workspace"
     pub default_window_mode: String,
     pub always_on_top: bool,
+    /// Disable mini mode completely and always use workspace mode
+    pub disable_mini_mode: bool,
     /// Number of dictionaries to show in mini mode (clamped to 1..=3)
     pub mini_max_dicts: u32,
     pub network: NetworkConfig,
@@ -109,6 +113,7 @@ impl Default for AppConfig {
             auto_start: false,
             default_window_mode: "mini".to_string(),
             always_on_top: false,
+            disable_mini_mode: false,
             mini_max_dicts: 1,
             network: NetworkConfig::default(),
             ai: AiConfig::default(),
@@ -120,6 +125,11 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn normalized(mut self) -> Self {
         self.mini_max_dicts = self.mini_max_dicts.clamp(1, 3);
+        if self.disable_mini_mode {
+            self.default_window_mode = "workspace".to_string();
+        } else if self.default_window_mode != "workspace" && self.default_window_mode != "mini" {
+            self.default_window_mode = "mini".to_string();
+        }
         self
     }
 
@@ -202,6 +212,15 @@ mod tests {
 
         fs::write(&cfg_path, r#"{"mini_max_dicts": 2}"#).unwrap();
         assert_eq!(AppConfig::load(&cfg_path).mini_max_dicts, 2);
+
+        fs::write(
+            &cfg_path,
+            r#"{"disable_mini_mode": true, "default_window_mode": "mini"}"#,
+        )
+        .unwrap();
+        let no_mini = AppConfig::load(&cfg_path);
+        assert!(no_mini.disable_mini_mode);
+        assert_eq!(no_mini.default_window_mode, "workspace");
 
         let _ = fs::remove_dir_all(&dir);
     }

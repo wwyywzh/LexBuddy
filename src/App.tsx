@@ -86,6 +86,11 @@ export default function App() {
   const lookupSeqRef = useRef<number>(0);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const miniDisabledRef = useRef<boolean>(false);
+
+  const miniDisabled = Boolean(config?.disable_mini_mode);
+  const effectiveMode: WindowMode = miniDisabled ? "workspace" : mode;
+  miniDisabledRef.current = miniDisabled;
 
   const vocabSet = useMemo(() => new Set(vocab.map((v) => v.word.toLowerCase())), [vocab]);
   const activeThemePref = appearancePreview.theme ?? config?.theme ?? "system";
@@ -136,8 +141,9 @@ export default function App() {
       ]);
       setConfig(cfg);
       setRuntimeInfo(rt);
-      const targetMode =
-        pending?.mode === "workspace" || pending?.mode === "mini"
+      const targetMode = cfg.disable_mini_mode
+        ? "workspace"
+        : pending?.mode === "workspace" || pending?.mode === "mini"
           ? pending.mode
           : cfg.default_window_mode === "workspace"
             ? "workspace"
@@ -187,7 +193,11 @@ export default function App() {
 
     unlisteners.push(
       listen<string>("app://set-mode", (e) => {
-        const target = e.payload === "workspace" ? "workspace" : "mini";
+        const target = miniDisabledRef.current
+          ? "workspace"
+          : e.payload === "workspace"
+            ? "workspace"
+            : "mini";
         setMode(target);
         if (target === "mini") setNav("lookup");
       }),
@@ -514,9 +524,9 @@ export default function App() {
   const enabledDictCount = dictionaries.filter((d) => d.enabled).length;
   const miniLimit = Math.min(3, Math.max(1, config?.mini_max_dicts ?? 1));
   const visibleDefinitions =
-    mode === "mini" ? orderedDefinitions.slice(0, miniLimit) : orderedDefinitions;
+    effectiveMode === "mini" ? orderedDefinitions.slice(0, miniLimit) : orderedDefinitions;
   const hiddenMiniCount =
-    mode === "mini" ? Math.max(0, orderedDefinitions.length - miniLimit) : 0;
+    effectiveMode === "mini" ? Math.max(0, orderedDefinitions.length - miniLimit) : 0;
 
   return (
     <div
@@ -526,10 +536,21 @@ export default function App() {
         color: "var(--text-primary)",
         borderColor: "var(--border-subtle)",
       }}
+      onContextMenu={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest("input, textarea, [contenteditable='true']")) return;
+        if (window.getSelection()?.toString()) return;
+        e.preventDefault();
+      }}
     >
       {/* ==================== Custom Frameless Titlebar ==================== */}
       <header
         data-tauri-drag-region
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          api.showWindowSystemMenu().catch(() => {});
+        }}
         className="h-10 px-3 flex items-center justify-between gap-2 border-b shrink-0"
         style={{
           background: "var(--bg-sidebar)",
@@ -546,7 +567,7 @@ export default function App() {
             className="text-xs px-1.5 py-0.5 rounded hidden sm:inline"
             style={{ background: "var(--bg-tag)", color: "var(--text-muted)" }}
           >
-            {mode === "mini" ? "迷你查词" : "完整工作台"}
+            {effectiveMode === "mini" ? "迷你查词" : "完整工作台"}
           </span>
         </div>
 
@@ -590,28 +611,30 @@ export default function App() {
             )}
           </button>
 
-          <button
-            onClick={() => switchMode(mode === "mini" ? "workspace" : "mini")}
-            title={mode === "mini" ? "展开完整工作台" : "切回迷你查词卡片"}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium cursor-pointer transition-opacity hover:opacity-90"
-            style={{
-              background: mode === "mini" ? "var(--accent)" : "var(--bg-card)",
-              color: mode === "mini" ? "#ffffff" : "var(--text-primary)",
-              border: mode === "mini" ? "none" : "1px solid var(--border-subtle)",
-            }}
-          >
-            {mode === "mini" ? (
-              <>
-                <Maximize2 className="w-3 h-3" />
-                <span>展开</span>
-              </>
-            ) : (
-              <>
-                <Minimize2 className="w-3 h-3" />
-                <span>迷你</span>
-              </>
-            )}
-          </button>
+          {!miniDisabled && (
+            <button
+              onClick={() => switchMode(effectiveMode === "mini" ? "workspace" : "mini")}
+              title={effectiveMode === "mini" ? "展开完整工作台" : "切回迷你查词卡片"}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium cursor-pointer transition-opacity hover:opacity-90"
+              style={{
+                background: effectiveMode === "mini" ? "var(--accent)" : "var(--bg-card)",
+                color: effectiveMode === "mini" ? "#ffffff" : "var(--text-primary)",
+                border: effectiveMode === "mini" ? "none" : "1px solid var(--border-subtle)",
+              }}
+            >
+              {effectiveMode === "mini" ? (
+                <>
+                  <Maximize2 className="w-3 h-3" />
+                  <span>展开</span>
+                </>
+              ) : (
+                <>
+                  <Minimize2 className="w-3 h-3" />
+                  <span>迷你</span>
+                </>
+              )}
+            </button>
+          )}
 
           <button
             onClick={() => api.hideToTray()}
@@ -742,6 +765,9 @@ export default function App() {
               onRefreshDictionaries={handleRefreshDictionaries}
               onConfigSaved={(saved) => {
                 setConfig(saved);
+                if (saved.disable_mini_mode) {
+                  setMode("workspace");
+                }
                 setAppearancePreview({});
                 api.getRuntimeInfo().then(setRuntimeInfo).catch(() => {});
               }}
@@ -756,7 +782,7 @@ export default function App() {
           /* ==================== Lookup View (Both Mini & Workspace) ==================== */
           <div className="flex-1 flex min-w-0 min-h-0">
             {/* Workspace Left Sidebar: Search + Candidates / History */}
-            {mode === "workspace" && (
+            {effectiveMode === "workspace" && (
               <aside
                 className="w-56 shrink-0 border-r flex flex-col min-h-0"
                 style={{
@@ -879,7 +905,7 @@ export default function App() {
             {/* Right / Main Reading Canvas */}
             <div className="flex-1 flex flex-col min-w-0 min-h-0">
               {/* Mini Mode Top Search Input */}
-              {mode === "mini" && (
+              {effectiveMode === "mini" && (
                 <div
                   className="px-3.5 py-2.5 border-b shrink-0 relative"
                   style={{ borderColor: "var(--border-subtle)" }}
@@ -1143,7 +1169,7 @@ export default function App() {
                   {runtimeInfo?.is_portable ? " · 便携模式" : ""}
                 </span>
                 <div className="flex items-center gap-2.5 shrink-0">
-                  {mode === "mini" && (
+                  {effectiveMode === "mini" && (
                     <button
                       onClick={openLibrary}
                       className="cursor-pointer hover:underline"

@@ -61,15 +61,149 @@ pub fn is_reasoning_model(model: &str) -> bool {
         || bare.starts_with("o4-")
         || bare == "gpt-5"
         || bare.starts_with("gpt-5-")
+        || bare.starts_with("gpt-5.")
 }
 
-pub fn make_ai_cache_key(query: &str, model: &str, system_prompt: &str) -> String {
+/// Apply provider/model-specific fields to disable thinking / reasoning tokens and speed up output.
+/// Returns `true` if a thinking-control field was inserted into `payload`.
+pub fn apply_disable_thinking_params(
+    payload: &mut serde_json::Value,
+    base_url: &str,
+    model: &str,
+) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let base_lower = base_url.trim().to_ascii_lowercase();
+    let model_lower = model.trim().to_ascii_lowercase();
+    let bare = model_lower.rsplit('/').next().unwrap_or("");
+
+    if base_lower.contains("openrouter.ai") {
+        obj.insert("reasoning".to_string(), json!({ "enabled": false }));
+        return true;
+    }
+
+    if base_lower.contains(":11434") || base_lower.contains("ollama") {
+        obj.insert("think".to_string(), json!(false));
+        return true;
+    }
+
+    if base_lower.contains("siliconflow")
+        || base_lower.contains("dashscope")
+        || base_lower.contains("aliyuncs")
+        || base_lower.contains("modelscope")
+        || bare.starts_with("qwen3")
+        || bare.starts_with("qwq")
+    {
+        obj.insert("enable_thinking".to_string(), json!(false));
+        return true;
+    }
+
+    if base_lower.contains("bigmodel.cn")
+        || base_lower.contains("zhipu")
+        || base_lower.contains("volces.com")
+        || base_lower.contains("deepseek.com")
+        || bare.starts_with("glm-4.5")
+        || bare.starts_with("glm-4.6")
+        || bare.starts_with("glm-4.7")
+        || bare.starts_with("glm-z")
+        || bare.starts_with("doubao-")
+        || bare.contains("deepseek")
+    {
+        obj.insert("thinking".to_string(), json!({ "type": "disabled" }));
+        return true;
+    }
+
+    if base_lower.contains("generativelanguage.googleapis.com") || bare.starts_with("gemini-") {
+        let effort = if bare.contains("2.5-pro") {
+            "low"
+        } else {
+            "none"
+        };
+        obj.insert("reasoning_effort".to_string(), json!(effort));
+        return true;
+    }
+
+    if is_reasoning_model(model) {
+        let effort = if bare.starts_with("gpt-5.") {
+            "none"
+        } else if bare == "gpt-5" || bare.starts_with("gpt-5-") {
+            "minimal"
+        } else {
+            "low"
+        };
+        obj.insert("reasoning_effort".to_string(), json!(effort));
+        return true;
+    }
+
+    // Standard non-reasoning OpenAI models (e.g. gpt-4o / gpt-4.1 / gpt-3.5) have no thinking mode
+    if bare.starts_with("gpt-4") || bare.starts_with("gpt-3.5") {
+        return false;
+    }
+
+    // Generic custom OpenAI-compatible gateways/models: try `reasoning_effort: "none"`
+    // (if the gateway rejects unknown fields with 400/422, caller falls back transparently).
+    obj.insert("reasoning_effort".to_string(), json!("none"));
+    true
+}
+
+pub fn build_chat_payload(
+    cfg: &AiConfig,
+    messages: serde_json::Value,
+    stream: bool,
+    allow_disable_thinking: bool,
+) -> (serde_json::Value, bool) {
+    let model = cfg.model.trim();
+    let mut payload = json!({
+        "model": model,
+        "stream": stream,
+        "messages": messages,
+    });
+    if !is_reasoning_model(model) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("temperature".to_string(), json!(cfg.temperature));
+        }
+    }
+    let applied_thinking = if allow_disable_thinking && cfg.disable_thinking {
+        apply_disable_thinking_params(&mut payload, &cfg.base_url, model)
+    } else {
+        false
+    };
+    (payload, applied_thinking)
+}
+
+fn is_unsupported_thinking_param_error(status: reqwest::StatusCode, body: &str) -> bool {
+    let code = status.as_u16();
+    if code != 400 && code != 422 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("unknown")
+        || lower.contains("unrecognized")
+        || lower.contains("unexpected")
+        || lower.contains("extra_forbidden")
+        || lower.contains("enable_thinking")
+        || lower.contains("reasoning_effort")
+        || lower.contains("thinking")
+        || lower.contains("think")
+        || lower.contains("reasoning")
+}
+
+pub fn make_ai_cache_key(
+    query: &str,
+    model: &str,
+    system_prompt: &str,
+    disable_thinking: bool,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(query.trim().to_lowercase().as_bytes());
     hasher.update(b"|");
     hasher.update(model.trim().as_bytes());
     hasher.update(b"|");
     hasher.update(system_prompt.trim().as_bytes());
+    if disable_thinking {
+        hasher.update(b"|no_think");
+    }
     hex::encode(hasher.finalize())
 }
 
@@ -89,7 +223,12 @@ pub async fn stream_ai_explanation(
         bail!("查询内容不能为空");
     }
 
-    let cache_key = make_ai_cache_key(&trimmed, &cfg.model, &cfg.system_prompt);
+    let cache_key = make_ai_cache_key(
+        &trimmed,
+        &cfg.model,
+        &cfg.system_prompt,
+        cfg.disable_thinking,
+    );
     if cfg.cache_enabled && !bypass_cache {
         if let Some(cached) = db.get_ai_cache(&cache_key) {
             if *cancel_rx.borrow() != request_id {
@@ -131,31 +270,25 @@ pub async fn stream_ai_explanation(
         )?,
     };
 
-    let mut payload = json!({
-        "model": model,
-        "stream": true,
-        "messages": [
-            { "role": "system", "content": cfg.system_prompt },
-            { "role": "user", "content": trimmed }
-        ]
-    });
-    if !is_reasoning_model(model) {
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("temperature".to_string(), json!(cfg.temperature));
+    let messages = json!([
+        { "role": "system", "content": cfg.system_prompt },
+        { "role": "user", "content": trimmed }
+    ]);
+
+    let (payload, applied_thinking) = build_chat_payload(&cfg, messages.clone(), true, true);
+    let send_once = |body_json: &serde_json::Value| {
+        let mut req = client
+            .post(&endpoint)
+            .header("Content-Type", "application/json")
+            .json(body_json);
+        if !cfg.api_key.trim().is_empty() {
+            req = req.bearer_auth(cfg.api_key.trim());
         }
-    }
+        req.send()
+    };
 
-    let mut req = client
-        .post(&endpoint)
-        .header("Content-Type", "application/json")
-        .json(&payload);
-
-    if !cfg.api_key.trim().is_empty() {
-        req = req.bearer_auth(cfg.api_key.trim());
-    }
-
-    let resp = tokio::select! {
-        res = tokio::time::timeout(std::time::Duration::from_secs(60), req.send()) => {
+    let mut resp = tokio::select! {
+        res = tokio::time::timeout(std::time::Duration::from_secs(60), send_once(&payload)) => {
             match res {
                 Ok(r) => r?,
                 Err(_) => bail!("AI 接口响应超时（60 秒未收到首包响应）"),
@@ -163,11 +296,30 @@ pub async fn stream_ai_explanation(
         }
         _ = wait_until_cancelled(&mut cancel_rx, &request_id) => return Ok(()),
     };
-    let status = resp.status();
+    let mut status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        let preview: String = body.chars().take(240).collect();
-        bail!("AI 接口返回错误 ({}): {}", status.as_u16(), preview);
+        if applied_thinking && is_unsupported_thinking_param_error(status, &body) {
+            let (fallback_payload, _) = build_chat_payload(&cfg, messages, true, false);
+            resp = tokio::select! {
+                res = tokio::time::timeout(std::time::Duration::from_secs(60), send_once(&fallback_payload)) => {
+                    match res {
+                        Ok(r) => r?,
+                        Err(_) => bail!("AI 接口响应超时（60 秒未收到首包响应）"),
+                    }
+                }
+                _ = wait_until_cancelled(&mut cancel_rx, &request_id) => return Ok(()),
+            };
+            status = resp.status();
+            if !status.is_success() {
+                let retry_body = resp.text().await.unwrap_or_default();
+                let preview: String = retry_body.chars().take(240).collect();
+                bail!("AI 接口返回错误 ({}): {}", status.as_u16(), preview);
+            }
+        } else {
+            let preview: String = body.chars().take(240).collect();
+            bail!("AI 接口返回错误 ({}): {}", status.as_u16(), preview);
+        }
     }
 
     let content_type = resp
@@ -344,23 +496,48 @@ pub async fn test_ai_connection(cfg: &AiConfig, net: &NetworkConfig) -> Result<S
     )?;
 
     // Omit max_tokens for compatibility with OpenAI reasoning models (o1/o3/gpt-5).
-    let mut req = client
-        .post(&endpoint)
-        .header("Content-Type", "application/json")
-        .json(&json!({
-            "model": model,
-            "messages": [
-                { "role": "user", "content": "Reply with OK only." }
-            ]
-        }));
-    if !cfg.api_key.trim().is_empty() {
-        req = req.bearer_auth(cfg.api_key.trim());
-    }
+    let messages = json!([
+        { "role": "user", "content": "Reply with OK only." }
+    ]);
+    let mut payload = json!({
+        "model": model,
+        "messages": messages,
+    });
+    let applied_thinking = if cfg.disable_thinking {
+        apply_disable_thinking_params(&mut payload, base, model)
+    } else {
+        false
+    };
 
-    let resp = req.send().await?;
+    let send_test = |body_json: &serde_json::Value| {
+        let mut req = client
+            .post(&endpoint)
+            .header("Content-Type", "application/json")
+            .json(body_json);
+        if !cfg.api_key.trim().is_empty() {
+            req = req.bearer_auth(cfg.api_key.trim());
+        }
+        req.send()
+    };
+
+    let resp = send_test(&payload).await?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
+        if applied_thinking && is_unsupported_thinking_param_error(status, &body) {
+            let fallback_payload = json!({
+                "model": model,
+                "messages": messages,
+            });
+            let retry_resp = send_test(&fallback_payload).await?;
+            let retry_status = retry_resp.status();
+            if !retry_status.is_success() {
+                let retry_body = retry_resp.text().await.unwrap_or_default();
+                let preview: String = retry_body.chars().take(200).collect();
+                bail!("连接失败 ({}): {}", retry_status.as_u16(), preview);
+            }
+            return Ok(format!("连接成功 ({} · {})", retry_status.as_u16(), model));
+        }
         let preview: String = body.chars().take(200).collect();
         bail!("连接失败 ({}): {}", status.as_u16(), preview);
     }
@@ -404,5 +581,94 @@ mod tests {
     fn test_parse_non_stream_json_fallback() {
         let json_body = r#"{"choices":[{"message":{"content":"Hello world"}}]}"#;
         assert_eq!(parse_non_stream_content(json_body).as_deref(), Some("Hello world"));
+    }
+
+    #[test]
+    fn test_disable_thinking_payloads_by_provider() {
+        let make_cfg = |base_url: &str, model: &str| AiConfig {
+            base_url: base_url.to_string(),
+            model: model.to_string(),
+            disable_thinking: true,
+            ..Default::default()
+        };
+        let msgs = json!([{"role": "user", "content": "hi"}]);
+
+        let (p_or, applied) = build_chat_payload(
+            &make_cfg("https://openrouter.ai/api/v1", "qwen/qwen3-32b"),
+            msgs.clone(),
+            true,
+            true,
+        );
+        assert!(applied);
+        assert_eq!(p_or["reasoning"]["enabled"], false);
+
+        let (p_sf, applied) = build_chat_payload(
+            &make_cfg("https://api.siliconflow.cn/v1", "Qwen/Qwen3-8B"),
+            msgs.clone(),
+            true,
+            true,
+        );
+        assert!(applied);
+        assert_eq!(p_sf["enable_thinking"], false);
+
+        let (p_ds, applied) = build_chat_payload(
+            &make_cfg("https://api.deepseek.com/v1", "deepseek-chat"),
+            msgs.clone(),
+            true,
+            true,
+        );
+        assert!(applied);
+        assert_eq!(p_ds["thinking"]["type"], "disabled");
+
+        let (p_ol, applied) = build_chat_payload(
+            &make_cfg("http://127.0.0.1:11434/v1", "qwen3:8b"),
+            msgs.clone(),
+            true,
+            true,
+        );
+        assert!(applied);
+        assert_eq!(p_ol["think"], false);
+
+        let (p_gpt5, applied) = build_chat_payload(
+            &make_cfg("https://api.openai.com/v1", "gpt-5-mini"),
+            msgs.clone(),
+            true,
+            true,
+        );
+        assert!(applied);
+        assert_eq!(p_gpt5["reasoning_effort"], "minimal");
+        assert!(p_gpt5.get("temperature").is_none());
+
+        let (p_gpt51, applied) = build_chat_payload(
+            &make_cfg("https://api.openai.com/v1", "gpt-5.1"),
+            msgs.clone(),
+            true,
+            true,
+        );
+        assert!(applied);
+        assert_eq!(p_gpt51["reasoning_effort"], "none");
+
+        let (p_4o, applied) = build_chat_payload(
+            &make_cfg("https://api.openai.com/v1", "gpt-4o-mini"),
+            msgs.clone(),
+            true,
+            true,
+        );
+        assert!(!applied);
+        assert!(p_4o.get("reasoning_effort").is_none());
+
+        let (p_4o_proxy, applied) = build_chat_payload(
+            &make_cfg("https://proxy.example.com/v1", "gpt-4o-mini"),
+            msgs,
+            true,
+            true,
+        );
+        assert!(!applied);
+        assert!(p_4o_proxy.get("reasoning_effort").is_none());
+
+        assert_ne!(
+            make_ai_cache_key("hello", "gpt-5", "sys", false),
+            make_ai_cache_key("hello", "gpt-5", "sys", true),
+        );
     }
 }

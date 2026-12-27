@@ -27,6 +27,7 @@ export const api = {
     invoke<void>("set_always_on_top", { pinned }),
   setThemeIcon: (colorTheme: string, isDark: boolean) =>
     invoke<void>("set_theme_icon", { colorTheme, isDark }),
+  showWindowSystemMenu: () => invoke<void>("show_window_system_menu"),
   hideToTray: () => invoke<void>("hide_to_tray"),
 
   importMdxFiles: (paths: string[]) =>

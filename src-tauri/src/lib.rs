@@ -87,11 +87,30 @@ fn window_size_for_mode(mode: &str) -> (f64, f64) {
     }
 }
 
+fn build_tray_menu(app: &AppHandle, disable_mini_mode: bool) -> tauri::Result<Menu<tauri::Wry>> {
+    let show_i = MenuItem::with_id(app, "show", "打开查词", true, None::<&str>)?;
+    let work_i = MenuItem::with_id(app, "mode_workspace", "完整工作台", true, None::<&str>)?;
+    let update_i = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
+    let quit_i = MenuItem::with_id(app, "quit", "退出 LexBuddy", true, None::<&str>)?;
+    if disable_mini_mode {
+        Menu::with_items(app, &[&show_i, &work_i, &update_i, &quit_i])
+    } else {
+        let mini_i = MenuItem::with_id(app, "mode_mini", "迷你卡片模式", true, None::<&str>)?;
+        Menu::with_items(app, &[&show_i, &mini_i, &work_i, &update_i, &quit_i])
+    }
+}
+
 pub fn show_or_create_main_window(
     app: &AppHandle,
     target_mode: Option<&str>,
     settings_section: Option<&str>,
 ) {
+    let disable_mini = app
+        .try_state::<AppState>()
+        .map(|s| s.config.lock().unwrap().disable_mini_mode)
+        .unwrap_or(false);
+    let effective_target = target_mode.map(|m| if disable_mini { "workspace" } else { m });
+
     if let Some(state) = app.try_state::<AppState>() {
         *state.hidden_since.lock().unwrap() = None;
     }
@@ -100,9 +119,11 @@ pub fn show_or_create_main_window(
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
-        if let Some(mode) = target_mode {
+        if let Some(mode) = effective_target {
             let _ = apply_window_mode_size(&win, mode);
             let _ = win.emit("app://set-mode", mode);
+        } else if disable_mini {
+            let _ = win.emit("app://set-mode", "workspace");
         }
         if let Some(section) = settings_section {
             let _ = win.emit("app://open-settings", section);
@@ -117,10 +138,15 @@ pub fn show_or_create_main_window(
         .try_state::<AppState>()
         .map(|s| {
             let cfg = s.config.lock().unwrap();
-            (
-                target_mode
+            let resolved_mode = if cfg.disable_mini_mode {
+                "workspace".to_string()
+            } else {
+                effective_target
                     .map(|m| m.to_string())
-                    .unwrap_or_else(|| cfg.default_window_mode.clone()),
+                    .unwrap_or_else(|| cfg.default_window_mode.clone())
+            };
+            (
+                resolved_mode,
                 cfg.always_on_top,
                 cfg.color_theme.clone(),
                 s.current_is_dark.load(Ordering::SeqCst),
@@ -246,9 +272,9 @@ fn get_config(state: State<'_, AppState>) -> AppConfig {
 #[tauri::command]
 fn save_config(app: AppHandle, state: State<'_, AppState>, new_config: AppConfig) -> Result<AppConfig, String> {
     let new_config = new_config.normalized();
-    let (old_hotkey, old_autostart) = {
+    let (old_hotkey, old_autostart, old_disable_mini) = {
         let guard = state.config.lock().unwrap();
-        (guard.hotkey.clone(), guard.auto_start)
+        (guard.hotkey.clone(), guard.auto_start, guard.disable_mini_mode)
     };
 
     let new_hk = new_config.hotkey.trim();
@@ -297,6 +323,16 @@ fn save_config(app: AppHandle, state: State<'_, AppState>, new_config: AppConfig
 
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_always_on_top(new_config.always_on_top);
+        if new_config.disable_mini_mode && !old_disable_mini {
+            let _ = apply_window_mode_size(&win, "workspace");
+        }
+    }
+    if new_config.disable_mini_mode != old_disable_mini {
+        if let Some(tray) = app.tray_by_id("main-tray") {
+            if let Ok(menu) = build_tray_menu(&app, new_config.disable_mini_mode) {
+                let _ = tray.set_menu(Some(menu));
+            }
+        }
     }
     let is_dark = state.current_is_dark.load(Ordering::SeqCst);
     theme_icon::apply_app_icon(&app, &new_config.color_theme, is_dark);
@@ -317,11 +353,18 @@ fn set_theme_icon(
 
 #[tauri::command]
 fn set_window_mode(app: AppHandle, state: State<'_, AppState>, mode: String) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("main") {
-        apply_window_mode_size(&win, &mode)?;
-    }
     let mut cfg = state.config.lock().unwrap();
-    cfg.default_window_mode = mode;
+    let effective_mode = if cfg.disable_mini_mode {
+        "workspace".to_string()
+    } else if mode == "workspace" {
+        "workspace".to_string()
+    } else {
+        "mini".to_string()
+    };
+    if let Some(win) = app.get_webview_window("main") {
+        apply_window_mode_size(&win, &effective_mode)?;
+    }
+    cfg.default_window_mode = effective_mode;
     let _ = cfg.save(&state.paths.config_path);
     Ok(())
 }
@@ -335,6 +378,130 @@ fn set_always_on_top(app: AppHandle, state: State<'_, AppState>, pinned: bool) -
     cfg.always_on_top = pinned;
     let _ = cfg.save(&state.paths.config_path);
     Ok(())
+}
+
+#[tauri::command]
+fn show_window_system_menu(app: AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let Some(win) = app.get_webview_window("main") else {
+            return Ok(());
+        };
+        let win_clone = win.clone();
+        win.run_on_main_thread(move || {
+            let Ok(hwnd) = win_clone.hwnd() else {
+                return;
+            };
+            show_win32_system_menu(hwnd.0 as *mut std::ffi::c_void);
+        })
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn show_win32_system_menu(hwnd: *mut std::ffi::c_void) {
+    const MF_BYCOMMAND: u32 = 0x0000_0000;
+    const MF_ENABLED: u32 = 0x0000_0000;
+    const MF_GRAYED: u32 = 0x0000_0001;
+    const TPM_LEFTALIGN: u32 = 0x0000;
+    const TPM_TOPALIGN: u32 = 0x0000;
+    const TPM_RIGHTBUTTON: u32 = 0x0002;
+    const TPM_RETURNCMD: u32 = 0x0100;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const SC_SIZE: u32 = 0xF000;
+    const SC_MOVE: u32 = 0xF010;
+    const SC_MINIMIZE: u32 = 0xF020;
+    const SC_MAXIMIZE: u32 = 0xF030;
+    const SC_CLOSE: u32 = 0xF060;
+    const SC_RESTORE: u32 = 0xF120;
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMenu(h_wnd: *mut std::ffi::c_void, b_revert: i32) -> *mut std::ffi::c_void;
+        fn EnableMenuItem(
+            h_menu: *mut std::ffi::c_void,
+            u_id_enable_item: u32,
+            u_enable: u32,
+        ) -> i32;
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
+        fn SetForegroundWindow(h_wnd: *mut std::ffi::c_void) -> i32;
+        fn IsZoomed(h_wnd: *mut std::ffi::c_void) -> i32;
+        fn TrackPopupMenu(
+            h_menu: *mut std::ffi::c_void,
+            u_flags: u32,
+            x: i32,
+            y: i32,
+            n_reserved: i32,
+            h_wnd: *mut std::ffi::c_void,
+            prc_rect: *const std::ffi::c_void,
+        ) -> i32;
+        fn PostMessageW(
+            h_wnd: *mut std::ffi::c_void,
+            msg: u32,
+            w_param: usize,
+            l_param: isize,
+        ) -> i32;
+    }
+
+    // SAFETY: `hwnd` is a valid Win32 window handle owned by the main UI thread.
+    unsafe {
+        let h_menu = GetSystemMenu(hwnd, 0);
+        if h_menu.is_null() {
+            return;
+        }
+        let is_max = IsZoomed(hwnd) != 0;
+        let _ = EnableMenuItem(
+            h_menu,
+            SC_RESTORE,
+            MF_BYCOMMAND | if is_max { MF_ENABLED } else { MF_GRAYED },
+        );
+        let _ = EnableMenuItem(
+            h_menu,
+            SC_MOVE,
+            MF_BYCOMMAND | if is_max { MF_GRAYED } else { MF_ENABLED },
+        );
+        let _ = EnableMenuItem(
+            h_menu,
+            SC_SIZE,
+            MF_BYCOMMAND | if is_max { MF_GRAYED } else { MF_ENABLED },
+        );
+        let _ = EnableMenuItem(h_menu, SC_MINIMIZE, MF_BYCOMMAND | MF_ENABLED);
+        let _ = EnableMenuItem(
+            h_menu,
+            SC_MAXIMIZE,
+            MF_BYCOMMAND | if is_max { MF_GRAYED } else { MF_ENABLED },
+        );
+        let _ = EnableMenuItem(h_menu, SC_CLOSE, MF_BYCOMMAND | MF_ENABLED);
+
+        let mut pt = Point { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return;
+        }
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            h_menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        if cmd > 0 {
+            let _ = PostMessageW(hwnd, WM_SYSCOMMAND, cmd as usize, 0);
+        }
+    }
 }
 
 #[tauri::command]
@@ -621,7 +788,12 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
 
     let initial_hotkey = config.hotkey.clone();
     let should_start_minimized = start_minimized_arg || config.start_minimized;
-    let initial_mode = config.default_window_mode.clone();
+    let initial_disable_mini = config.disable_mini_mode;
+    let initial_mode = if initial_disable_mini {
+        "workspace".to_string()
+    } else {
+        config.default_window_mode.clone()
+    };
     let initial_pinned = config.always_on_top;
     let initial_color_theme = config.color_theme.clone();
     let initial_is_dark = config.theme == "dark";
@@ -700,12 +872,7 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
             });
 
             // 2. Setup System Tray
-            let show_i = MenuItem::with_id(app, "show", "打开查词", true, None::<&str>)?;
-            let mini_i = MenuItem::with_id(app, "mode_mini", "迷你卡片模式", true, None::<&str>)?;
-            let work_i = MenuItem::with_id(app, "mode_workspace", "完整工作台", true, None::<&str>)?;
-            let update_i = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "退出 LexBuddy", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_i, &mini_i, &work_i, &update_i, &quit_i])?;
+            let menu = build_tray_menu(app.handle(), initial_disable_mini)?;
 
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&menu)
@@ -804,6 +971,7 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
             set_window_mode,
             set_always_on_top,
             set_theme_icon,
+            show_window_system_menu,
             hide_to_tray,
             import_mdx_files,
             scan_local_dicts,
