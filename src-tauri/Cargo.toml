@@ -1,6 +1,6 @@
 [package]
 name = "lexbuddy"
-version = "0.1.11"
+version = "0.1.12"
 description = "LexBuddy - Lightweight system-tray desktop dictionary with MDX/MDD and OpenAI-compatible AI support"
 authors = ["wwyywzh"]
 edition = "2021"

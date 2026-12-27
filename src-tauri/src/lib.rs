@@ -49,8 +49,13 @@ pub struct AppState {
     pub ai_http_client: Mutex<Option<(NetworkConfig, reqwest::Client)>>,
     pub current_is_dark: AtomicBool,
     pub allow_exit: AtomicBool,
-    /// Whether this launch was started hidden (autostart `--minimized` or `start_minimized` config).
-    pub launch_minimized: bool,
+    /// Whether this launch is still in its initial hidden state (`--minimized` or
+    /// `start_minimized`). Cleared as soon as the user explicitly opens the window.
+    pub launch_minimized: AtomicBool,
+    /// Set once the frontend has loaded config and painted its first themed frame.
+    pub frontend_ready: AtomicBool,
+    /// Ensures the initial reveal of a window happens at most once.
+    pub startup_revealed: AtomicBool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -99,6 +104,14 @@ fn build_tray_menu(app: &AppHandle, disable_mini_mode: bool) -> tauri::Result<Me
     } else {
         let mini_i = MenuItem::with_id(app, "mode_mini", "迷你卡片模式", true, None::<&str>)?;
         Menu::with_items(app, &[&show_i, &mini_i, &work_i, &update_i, &quit_i])
+    }
+}
+
+fn window_bg_color(is_dark: bool) -> tauri::utils::config::Color {
+    if is_dark {
+        tauri::utils::config::Color(20, 23, 31, 255)
+    } else {
+        tauri::utils::config::Color(248, 250, 252, 255)
     }
 }
 
@@ -199,6 +212,57 @@ fn defer_show_or_create_main_window(app: &AppHandle) {
     });
 }
 
+/// Show the initial window exactly once, unless this is a still-unopened minimized launch
+/// or the user has already hidden it to tray.
+fn reveal_window_once(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if state.launch_minimized.load(Ordering::SeqCst)
+        || state.hidden_since.lock().unwrap().is_some()
+    {
+        return;
+    }
+    if state
+        .startup_revealed
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_background_color(Some(window_bg_color(
+            state.current_is_dark.load(Ordering::SeqCst),
+        )));
+        let pinned = state.config.lock().unwrap().always_on_top;
+        show_and_focus_window(&win, pinned);
+    }
+}
+
+/// The main window is created hidden so no blank/white frame can flash on screen. Reveal it
+/// once the frontend reports its first themed frame, or after a 2.5s safety timeout if the
+/// frontend never signals (so a broken page cannot leave the app stuck in the tray).
+fn schedule_startup_reveal(app: &AppHandle) {
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for _ in 0..50 {
+            let ready = app_handle
+                .try_state::<AppState>()
+                .map(|s| {
+                    s.frontend_ready.load(Ordering::SeqCst)
+                        || s.launch_minimized.load(Ordering::SeqCst)
+                        || s.startup_revealed.load(Ordering::SeqCst)
+                })
+                .unwrap_or(true);
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        reveal_window_once(&app_handle);
+    });
+}
+
 pub fn show_or_create_main_window(
     app: &AppHandle,
     target_mode: Option<&str>,
@@ -215,10 +279,14 @@ pub fn show_or_create_main_window(
     let effective_target = target_mode.map(|m| if disable_mini { "workspace" } else { m });
 
     if let Some(state) = app.try_state::<AppState>() {
+        state.launch_minimized.store(false, Ordering::SeqCst);
         *state.hidden_since.lock().unwrap() = None;
     }
 
     if let Some(win) = app.get_webview_window("main") {
+        if let Some(state) = app.try_state::<AppState>() {
+            state.startup_revealed.store(true, Ordering::SeqCst);
+        }
         show_and_focus_window(&win, pinned);
         if let Some(mode) = effective_target {
             let _ = apply_window_mode_size(&win, mode);
@@ -274,12 +342,18 @@ pub fn show_or_create_main_window(
         .center()
         .shadow(true)
         .always_on_top(always_on_top)
-        .visible(true)
+        .visible(false)
+        .background_color(window_bg_color(is_dark))
         .build()
     {
+        if let Some(state) = app.try_state::<AppState>() {
+            state.frontend_ready.store(false, Ordering::SeqCst);
+            state.startup_revealed.store(false, Ordering::SeqCst);
+        }
         attach_window_behaviors(&win, app.clone());
         theme_icon::apply_app_icon(app, &color_theme, is_dark);
-        show_and_focus_window(&win, always_on_top);
+        // Reveal once the recreated WebView has painted instead of flashing a blank window.
+        schedule_startup_reveal(app);
     }
 }
 
@@ -823,21 +897,13 @@ fn cancel_ai_stream(state: State<'_, AppState>) {
     ai::cancel_active_ai_request(&tx);
 }
 
-/// Called by the frontend once it has mounted. Guarantees the window is visible & foregrounded
-/// on normal launches (unless started with `--minimized`/`start_minimized`, or already hidden
-/// to tray by the user), as an extra safety net on top of the initial window configuration.
+/// Called by the frontend once the initial config has rendered and painted. Reveals the
+/// window on normal launches (never for `--minimized`/`start_minimized` launches until the
+/// user opens them, and never if already revealed or hidden to tray).
 #[tauri::command]
 fn ensure_main_window_visible(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    if state.launch_minimized {
-        return Ok(());
-    }
-    if state.hidden_since.lock().unwrap().is_some() {
-        return Ok(());
-    }
-    if let Some(win) = app.get_webview_window("main") {
-        let pinned = state.config.lock().unwrap().always_on_top;
-        show_and_focus_window(&win, pinned);
-    }
+    state.frontend_ready.store(true, Ordering::SeqCst);
+    reveal_window_once(&app);
     Ok(())
 }
 
@@ -935,7 +1001,9 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
         ai_http_client: Mutex::new(None),
         current_is_dark: AtomicBool::new(initial_is_dark),
         allow_exit: AtomicBool::new(false),
-        launch_minimized: should_start_minimized,
+        launch_minimized: AtomicBool::new(should_start_minimized),
+        frontend_ready: AtomicBool::new(false),
+        startup_revealed: AtomicBool::new(false),
     };
 
     let app = tauri::Builder::default()
@@ -1044,17 +1112,16 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
                 theme_icon::apply_app_icon(app.handle(), &initial_color_theme, initial_is_dark);
                 let _ = apply_window_mode_size(&win, &initial_mode);
                 let _ = win.set_always_on_top(initial_pinned);
+                let _ = win.set_background_color(Some(window_bg_color(initial_is_dark)));
                 if should_start_minimized {
                     let _ = win.hide();
-                } else {
-                    if initial_mode == "workspace" {
-                        let _ = win.center();
-                    }
-                    // Window is created visible in tauri.conf.json, so this is already
-                    // guaranteed shown even before the frontend mounts.
-                    show_and_focus_window(&win, initial_pinned);
+                } else if initial_mode == "workspace" {
+                    let _ = win.center();
                 }
             }
+            // Window is created hidden (`visible: false`) to avoid a blank/white flash; show it
+            // once the frontend has painted, or via the 2.5s native fallback timer.
+            schedule_startup_reveal(app.handle());
 
             // 5. Background deep-sleep monitor: destroy hidden WebView after idle timeout to drop RAM to ~6-12MB
             let handle_for_sleep = app.handle().clone();

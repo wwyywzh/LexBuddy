@@ -156,9 +156,6 @@ export default function App() {
         setNav("settings");
         setSettingsSection(pending.settings_section);
       }
-      // Safety net: once the frontend is actually live, make sure a normal launch
-      // presents the main window in front instead of silently staying in the tray.
-      api.ensureMainWindowVisible().catch(() => {});
       await refreshData();
 
       if (cfg.updater.auto_check) {
@@ -171,6 +168,26 @@ export default function App() {
       }
     })();
   }, [refreshData]);
+
+  // Window is created hidden to avoid a startup white flash. Once the real config has
+  // rendered (and theme classes are applied), wait two animation frames and ask the backend
+  // to reveal it. Backend also has a 2.5s fallback if this never fires.
+  const hasInitialConfig = config !== null;
+  useEffect(() => {
+    if (!hasInitialConfig) return;
+    let cancelled = false;
+    let secondRaf = 0;
+    const firstRaf = window.requestAnimationFrame(() => {
+      secondRaf = window.requestAnimationFrame(() => {
+        if (!cancelled) api.ensureMainWindowVisible().catch(() => {});
+      });
+    });
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(firstRaf);
+      if (secondRaf) window.cancelAnimationFrame(secondRaf);
+    };
+  }, [hasInitialConfig]);
 
   // Listen to backend Tauri events (focus search, tray mode switch, dict scan, AI stream)
   useEffect(() => {
@@ -553,13 +570,15 @@ export default function App() {
           <span data-tauri-drag-region className="text-xs font-semibold tracking-tight truncate">
             LexBuddy
           </span>
-          <span
-            data-tauri-drag-region
-            className="text-xs px-1.5 py-0.5 rounded hidden sm:inline"
-            style={{ background: "var(--bg-tag)", color: "var(--text-muted)" }}
-          >
-            {effectiveMode === "mini" ? "迷你查词" : "完整工作台"}
-          </span>
+          {effectiveMode === "mini" && (
+            <span
+              data-tauri-drag-region
+              className="text-xs px-1.5 py-0.5 rounded hidden sm:inline"
+              style={{ background: "var(--bg-tag)", color: "var(--text-muted)" }}
+            >
+              迷你查词
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
