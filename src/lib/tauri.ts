@@ -31,6 +31,7 @@ export const api = {
     invoke<void>("set_theme_icon", { colorTheme, isDark }),
   showWindowSystemMenu: () => invoke<void>("show_window_system_menu"),
   hideToTray: () => invoke<void>("hide_to_tray"),
+  ensureMainWindowVisible: () => invoke<void>("ensure_main_window_visible"),
 
   importMdxFiles: (paths: string[]) =>
     invoke<DictionaryInfo[]>("import_mdx_files", { paths }),

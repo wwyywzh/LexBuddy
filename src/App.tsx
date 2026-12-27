@@ -156,6 +156,9 @@ export default function App() {
         setNav("settings");
         setSettingsSection(pending.settings_section);
       }
+      // Safety net: once the frontend is actually live, make sure a normal launch
+      // presents the main window in front instead of silently staying in the tray.
+      api.ensureMainWindowVisible().catch(() => {});
       await refreshData();
 
       if (cfg.updater.auto_check) {
@@ -294,8 +297,8 @@ export default function App() {
           if (!res.cancelled) {
             setAiContent(res.full_text);
             setAiFromCache(res.from_cache);
-            setAiLoading(false);
           }
+          setAiLoading(false);
         })
         .catch((err) => {
           if (activeAiReqRef.current !== reqId) return;

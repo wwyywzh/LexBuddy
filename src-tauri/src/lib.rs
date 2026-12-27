@@ -49,6 +49,8 @@ pub struct AppState {
     pub ai_http_client: Mutex<Option<(NetworkConfig, reqwest::Client)>>,
     pub current_is_dark: AtomicBool,
     pub allow_exit: AtomicBool,
+    /// Whether this launch was started hidden (autostart `--minimized` or `start_minimized` config).
+    pub launch_minimized: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -100,6 +102,103 @@ fn build_tray_menu(app: &AppHandle, disable_mini_mode: bool) -> tauri::Result<Me
     }
 }
 
+/// Show/focus the window reliably. On Windows, background processes can be denied foreground
+/// activation, and windows created with `visible: false` may not be painted or brought forward
+/// by Tauri's `show()` alone, so also call Win32 directly on the main thread.
+fn show_and_focus_window(win: &WebviewWindow, keep_on_top: bool) {
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_focus();
+    #[cfg(windows)]
+    {
+        let win_clone = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            if let Ok(hwnd) = win_clone.hwnd() {
+                win32_show_and_bring_to_front(hwnd.0 as *mut std::ffi::c_void, keep_on_top);
+            }
+            let _ = win_clone.set_focus();
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = keep_on_top;
+    }
+}
+
+#[cfg(windows)]
+fn win32_show_and_bring_to_front(hwnd: *mut std::ffi::c_void, keep_on_top: bool) {
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const HWND_TOPMOST: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+    const HWND_NOTOPMOST: *mut std::ffi::c_void = -2isize as *mut std::ffi::c_void;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsIconic(h_wnd: *mut std::ffi::c_void) -> i32;
+        fn ShowWindow(h_wnd: *mut std::ffi::c_void, n_cmd_show: i32) -> i32;
+        fn SetWindowPos(
+            h_wnd: *mut std::ffi::c_void,
+            h_wnd_insert_after: *mut std::ffi::c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+        fn BringWindowToTop(h_wnd: *mut std::ffi::c_void) -> i32;
+        fn SetForegroundWindow(h_wnd: *mut std::ffi::c_void) -> i32;
+    }
+
+    // SAFETY: `hwnd` is the valid Win32 handle of LexBuddy's main window on the UI thread.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        if !keep_on_top {
+            // Briefly toggling TOPMOST raises a window from a background process above the
+            // current foreground window, then restores the user's normal stacking state.
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Defer showing the window to the next event-loop turn. The single-instance callback runs
+/// inside a Win32 WNDPROC (WM_COPYDATA); creating/showing a WebView2 window there can fail or
+/// block the second instance, so schedule it as a task instead.
+fn defer_show_or_create_main_window(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let app_for_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            show_or_create_main_window(&app_for_main, None, None);
+        });
+    });
+}
+
 pub fn show_or_create_main_window(
     app: &AppHandle,
     target_mode: Option<&str>,
@@ -109,6 +208,10 @@ pub fn show_or_create_main_window(
         .try_state::<AppState>()
         .map(|s| s.config.lock().unwrap().disable_mini_mode)
         .unwrap_or(false);
+    let pinned = app
+        .try_state::<AppState>()
+        .map(|s| s.config.lock().unwrap().always_on_top)
+        .unwrap_or(false);
     let effective_target = target_mode.map(|m| if disable_mini { "workspace" } else { m });
 
     if let Some(state) = app.try_state::<AppState>() {
@@ -116,9 +219,7 @@ pub fn show_or_create_main_window(
     }
 
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
+        show_and_focus_window(&win, pinned);
         if let Some(mode) = effective_target {
             let _ = apply_window_mode_size(&win, mode);
             let _ = win.emit("app://set-mode", mode);
@@ -178,7 +279,7 @@ pub fn show_or_create_main_window(
     {
         attach_window_behaviors(&win, app.clone());
         theme_icon::apply_app_icon(app, &color_theme, is_dark);
-        let _ = win.set_focus();
+        show_and_focus_window(&win, always_on_top);
     }
 }
 
@@ -662,8 +763,7 @@ async fn ask_ai_stream(
     };
     let cancel_rx = {
         let tx = state.ai_cancel_tx.lock().unwrap();
-        let _ = tx.send(request_id.clone());
-        tx.subscribe()
+        ai::begin_ai_request(&tx, &request_id)
     };
     let cached_client = {
         let mut guard = state.ai_http_client.lock().unwrap();
@@ -720,7 +820,25 @@ async fn ask_ai_stream(
 #[tauri::command]
 fn cancel_ai_stream(state: State<'_, AppState>) {
     let tx = state.ai_cancel_tx.lock().unwrap();
-    let _ = tx.send(String::new());
+    ai::cancel_active_ai_request(&tx);
+}
+
+/// Called by the frontend once it has mounted. Guarantees the window is visible & foregrounded
+/// on normal launches (unless started with `--minimized`/`start_minimized`, or already hidden
+/// to tray by the user), as an extra safety net on top of the initial window configuration.
+#[tauri::command]
+fn ensure_main_window_visible(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if state.launch_minimized {
+        return Ok(());
+    }
+    if state.hidden_since.lock().unwrap().is_some() {
+        return Ok(());
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let pinned = state.config.lock().unwrap().always_on_top;
+        show_and_focus_window(&win, pinned);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -817,12 +935,13 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
         ai_http_client: Mutex::new(None),
         current_is_dark: AtomicBool::new(initial_is_dark),
         allow_exit: AtomicBool::new(false),
+        launch_minimized: should_start_minimized,
     };
 
     let app = tauri::Builder::default()
         .manage(app_state)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_or_create_main_window(app, None, None);
+            defer_show_or_create_main_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -931,35 +1050,9 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
                     if initial_mode == "workspace" {
                         let _ = win.center();
                     }
-                    let _ = win.unminimize();
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                    // Ensure window becomes visible after the Win32 event loop & WebView2 finish initializing
-                    let app_handle_show = app.handle().clone();
-                    let _ = app.handle().run_on_main_thread(move || {
-                        if let Some(w) = app_handle_show.get_webview_window("main") {
-                            let _ = w.unminimize();
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
-                    });
-                    let app_handle_delay = app.handle().clone();
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                        let not_hidden = app_handle_delay
-                            .try_state::<AppState>()
-                            .map(|s| s.hidden_since.lock().unwrap().is_none())
-                            .unwrap_or(false);
-                        if not_hidden {
-                            if let Some(w) = app_handle_delay.get_webview_window("main") {
-                                if !w.is_visible().unwrap_or(false) {
-                                    let _ = w.unminimize();
-                                    let _ = w.show();
-                                    let _ = w.set_focus();
-                                }
-                            }
-                        }
-                    });
+                    // Window is created visible in tauri.conf.json, so this is already
+                    // guaranteed shown even before the frontend mounts.
+                    show_and_focus_window(&win, initial_pinned);
                 }
             }
 
@@ -1020,6 +1113,7 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
             import_vocab_file,
             ask_ai_stream,
             cancel_ai_stream,
+            ensure_main_window_visible,
             test_ai_config,
             test_network_proxy,
             clear_ai_cache,

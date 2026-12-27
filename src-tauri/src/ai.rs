@@ -276,6 +276,27 @@ pub fn make_ai_cache_key(
     hex::encode(hasher.finalize())
 }
 
+/// Track a new active AI request in the cancellation watch channel and return a receiver
+/// subscribed to this request id.
+///
+/// `watch::Sender::send` silently fails WITHOUT updating the stored value when there are
+/// currently zero receivers (which is the normal state between requests). Using `send_replace`
+/// guarantees the value is updated even with no subscribers, so the freshly subscribed receiver
+/// sees the real request id instead of the stale `""` (which previously made every lookup
+/// treated as cancelled and return an empty result).
+pub fn begin_ai_request(
+    tx: &tokio::sync::watch::Sender<String>,
+    request_id: &str,
+) -> tokio::sync::watch::Receiver<String> {
+    tx.send_replace(request_id.to_string());
+    tx.subscribe()
+}
+
+/// Cancel whichever AI request is currently active.
+pub fn cancel_active_ai_request(tx: &tokio::sync::watch::Sender<String>) {
+    tx.send_replace(String::new());
+}
+
 pub async fn stream_ai_explanation<F>(
     db: Arc<Database>,
     cfg: AiConfig,
@@ -563,8 +584,10 @@ where
         }
     }
 
-    // Automatic non-streaming fallback if streaming returned empty content or rejected `stream: true`
-    if (force_non_stream || full_text.trim().is_empty()) && !saw_reasoning {
+    // Automatic non-streaming fallback if streaming returned empty content or rejected `stream: true`.
+    // Try once even if reasoning deltas were seen: some gateways stream only reasoning chunks and put
+    // the final answer in the non-stream body.
+    if force_non_stream || full_text.trim().is_empty() {
         let non_stream_resp = tokio::select! {
             res = tokio::time::timeout(std::time::Duration::from_secs(60), send_with_retries(false)) => {
                 match res {
@@ -949,7 +972,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         tokio::spawn(async move {
-            for _ in 0..8 {
+            for _ in 0..12 {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
@@ -1047,7 +1070,7 @@ mod tests {
         // 2. Empty SSE stream falls back to non-streaming JSON
         let (tx2, _) = tokio::sync::watch::channel("req-2".to_string());
         let res2 = stream_ai_explanation(
-            db,
+            db.clone(),
             cfg1.clone(),
             net.clone(),
             None,
@@ -1065,10 +1088,150 @@ mod tests {
         assert!(test_ai_connection(&cfg1, &net).await.is_ok());
         let html_cfg = AiConfig {
             model: "html-endpoint".to_string(),
-            ..cfg1
+            ..cfg1.clone()
         };
         assert!(test_ai_connection(&html_cfg, &net).await.is_err());
 
+        // 4. Regression: a fresh request must not look immediately cancelled when the
+        //    watch channel starts out with zero receivers (the normal state between requests).
+        let (cancel_tx, initial_rx) = tokio::sync::watch::channel(String::new());
+        drop(initial_rx);
+        let cancel_rx = begin_ai_request(&cancel_tx, "req-fresh");
+        assert_eq!(*cancel_rx.borrow(), "req-fresh");
+        let mut fresh_chunks = Vec::new();
+        let res4 = stream_ai_explanation(
+            db,
+            cfg1,
+            net,
+            None,
+            "req-fresh".to_string(),
+            "fresh lookup".to_string(),
+            true,
+            cancel_rx,
+            |d| fresh_chunks.push(d),
+        )
+        .await
+        .unwrap();
+        assert!(!res4.cancelled);
+        assert_eq!(res4.full_text, "Hello LexBuddy");
+        assert_eq!(fresh_chunks.join(""), "Hello LexBuddy");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_begin_ai_request_watch_semantics() {
+        let (tx, initial_rx) = tokio::sync::watch::channel(String::new());
+        drop(initial_rx);
+
+        let mut rx1 = begin_ai_request(&tx, "req-1");
+        assert_eq!(*rx1.borrow(), "req-1");
+        // While active, the request must not be seen as cancelled.
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(30),
+                wait_until_cancelled(&mut rx1, "req-1"),
+            )
+            .await
+            .is_err()
+        );
+
+        // Starting a new request cancels the previous one.
+        let mut rx2 = begin_ai_request(&tx, "req-2");
+        assert_eq!(*rx2.borrow(), "req-2");
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            wait_until_cancelled(&mut rx1, "req-1"),
+        )
+        .await
+        .expect("previous request should be cancelled");
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(30),
+                wait_until_cancelled(&mut rx2, "req-2"),
+            )
+            .await
+            .is_err()
+        );
+
+        // Explicit cancellation stops the active request.
+        cancel_active_ai_request(&tx);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            wait_until_cancelled(&mut rx2, "req-2"),
+        )
+        .await
+        .expect("active request should be cancelled");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live OpenAI-compatible endpoint via LEXBUDDY_TEST_AI_BASE_URL / _MODEL / _API_KEY"]
+    async fn test_live_ai_lookup_against_configured_endpoint() {
+        let base_url =
+            std::env::var("LEXBUDDY_TEST_AI_BASE_URL").expect("set LEXBUDDY_TEST_AI_BASE_URL");
+        let model = std::env::var("LEXBUDDY_TEST_AI_MODEL").expect("set LEXBUDDY_TEST_AI_MODEL");
+        let api_key = std::env::var("LEXBUDDY_TEST_AI_API_KEY").unwrap_or_default();
+        let disable_thinking = std::env::var("LEXBUDDY_TEST_AI_DISABLE_THINKING")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
+        let dir = std::env::temp_dir().join(format!("lexbuddy_ai_live_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(dir.join("dicts")).unwrap();
+        let db = Arc::new(
+            Database::open(crate::paths::AppPaths {
+                exe_path: dir.join("LexBuddy.exe"),
+                exe_dir: dir.clone(),
+                data_dir: dir.join("data"),
+                webview_dir: dir.join("data/webview2"),
+                local_dicts_dir: dir.join("dicts"),
+                db_path: dir.join("data/lexbuddy.db"),
+                config_path: dir.join("data/config.json"),
+                is_portable: true,
+            })
+            .unwrap(),
+        );
+        let cfg = AiConfig {
+            base_url,
+            model,
+            api_key,
+            disable_thinking,
+            cache_enabled: false,
+            ..Default::default()
+        };
+        let net = NetworkConfig {
+            proxy_mode: "direct".to_string(),
+            ..Default::default()
+        };
+
+        let status = test_ai_connection(&cfg, &net)
+            .await
+            .expect("test_ai_connection should succeed");
+        assert!(status.contains("连接成功"), "unexpected status: {status}");
+
+        let (cancel_tx, initial_rx) = tokio::sync::watch::channel(String::new());
+        drop(initial_rx);
+        let cancel_rx = begin_ai_request(&cancel_tx, "live-req-1");
+        let mut streamed = String::new();
+        let res = stream_ai_explanation(
+            db,
+            cfg,
+            net,
+            None,
+            "live-req-1".to_string(),
+            "serendipity".to_string(),
+            true,
+            cancel_rx,
+            |delta| streamed.push_str(&delta),
+        )
+        .await
+        .expect("stream_ai_explanation should succeed");
+        assert!(!res.cancelled, "fresh live request must not be cancelled");
+        assert!(!res.full_text.trim().is_empty(), "live AI response was empty");
+        if !streamed.is_empty() {
+            assert_eq!(res.full_text, streamed);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
