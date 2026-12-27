@@ -276,6 +276,8 @@ export function SettingsView({
 
   const inputCls =
     "w-full px-3 py-1.5 rounded-lg border text-xs outline-none focus:ring-2 focus:ring-blue-500/30";
+  const compactInputCls =
+    "w-full px-2.5 py-1 rounded-lg border text-xs outline-none focus:ring-2 focus:ring-blue-500/30";
   const inputStyle = {
     background: "var(--bg-app)",
     borderColor: "var(--border-subtle)",
@@ -358,177 +360,183 @@ export function SettingsView({
           />
         </div>
       ) : (
-      <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+      <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5 text-xs">
         {section === "general" && (
-          <div className="space-y-4 max-w-2xl">
-            {/* Appearance: Color Themes + Font Size + Dark Mode */}
+          <div className="space-y-2.5 max-w-2xl">
+            {/* Appearance: Color Themes + Font Size + Dark Mode + Mini Dict Count */}
             <div
-              className="rounded-xl border p-4 space-y-4"
+              className="rounded-xl border p-3 space-y-2.5"
               style={{ background: "var(--bg-card)", borderColor: "var(--border-subtle)" }}
             >
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 font-semibold text-sm">
-                  <Palette className="w-4 h-4" style={{ color: "var(--accent)" }} />
-                  <span>主题色彩与字体大小</span>
+                <div className="flex items-center gap-1.5 font-semibold text-xs">
+                  <Palette className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
+                  <span>外观与显示</span>
                 </div>
-                <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                   点击实时预览，记得保存
                 </span>
               </div>
 
               {/* Color Theme Swatches */}
-              <div className="space-y-2">
-                <div style={{ color: "var(--text-secondary)" }}>配色主题</div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              <div className="space-y-1">
+                <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  配色主题
+                </div>
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
                   {COLOR_THEMES.map((t) => {
                     const active = (draft.color_theme || "cobalt") === t.id;
                     return (
                       <button
                         key={t.id}
                         type="button"
+                        title={t.desc}
                         onClick={() => updateAppearanceDraft({ color_theme: t.id })}
-                        className="p-2.5 rounded-xl border text-left flex items-center gap-2.5 cursor-pointer transition-all"
-                        style={{
-                          background: active ? "var(--accent-soft)" : "var(--bg-app)",
-                          borderColor: active ? "var(--accent)" : "var(--border-subtle)",
-                        }}
-                      >
-                        <span
-                          className="w-7 h-7 rounded-lg shrink-0 flex items-center justify-center border"
-                          style={{
-                            background: t.surface,
-                            borderColor: "rgba(0,0,0,0.08)",
-                          }}
-                        >
-                          <span
-                            className="w-3.5 h-3.5 rounded-full"
-                            style={{ background: t.swatch }}
-                          />
-                        </span>
-                        <div className="min-w-0">
-                          <div className="font-semibold truncate">{t.label}</div>
-                          <div className="text-xs opacity-70 truncate">{t.desc}</div>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Font Size Selector */}
-              <div className="space-y-2">
-                <div style={{ color: "var(--text-secondary)" }}>UI 与词典正文大小</div>
-                <div className="grid grid-cols-4 gap-2">
-                  {FONT_SIZES.map((f) => {
-                    const active = (draft.font_size || "normal") === f.id;
-                    return (
-                      <button
-                        key={f.id}
-                        type="button"
-                        onClick={() => updateAppearanceDraft({ font_size: f.id })}
-                        className="py-2 px-2 rounded-xl border text-center cursor-pointer transition-all"
+                        className="px-2 py-1.5 rounded-lg border flex items-center gap-1.5 cursor-pointer transition-all"
                         style={{
                           background: active ? "var(--accent-soft)" : "var(--bg-app)",
                           borderColor: active ? "var(--accent)" : "var(--border-subtle)",
                           color: active ? "var(--accent-text)" : "var(--text-primary)",
                         }}
                       >
-                        <div className="font-semibold">{f.label}</div>
-                        <div className="opacity-70 mt-0.5 text-[11px]">{f.sample}</div>
+                        <span
+                          className="w-3 h-3 rounded-full shrink-0 border"
+                          style={{
+                            background: t.swatch,
+                            borderColor: "rgba(0,0,0,0.12)",
+                          }}
+                        />
+                        <span className="font-medium truncate text-[11px]">{t.label}</span>
                       </button>
                     );
                   })}
                 </div>
               </div>
 
+              {/* Font Size + Mini Dict Count */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="space-y-1">
+                  <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                    UI 与正文大小
+                  </div>
+                  <div className="grid grid-cols-4 gap-1">
+                    {FONT_SIZES.map((f) => {
+                      const active = (draft.font_size || "normal") === f.id;
+                      return (
+                        <button
+                          key={f.id}
+                          type="button"
+                          title={f.sample}
+                          onClick={() => updateAppearanceDraft({ font_size: f.id })}
+                          className="py-1 px-1.5 rounded-lg border text-center cursor-pointer transition-all font-medium text-[11px]"
+                          style={{
+                            background: active ? "var(--accent-soft)" : "var(--bg-app)",
+                            borderColor: active ? "var(--accent)" : "var(--border-subtle)",
+                            color: active ? "var(--accent-text)" : "var(--text-primary)",
+                          }}
+                        >
+                          {f.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                    迷你模式展开词典数
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {[
+                      { value: 1, label: "1 本" },
+                      { value: 2, label: "2 本" },
+                      { value: 3, label: "3 本" },
+                    ].map((opt) => {
+                      const currentVal = Math.min(3, Math.max(1, draft.mini_max_dicts || 1));
+                      const active = currentVal === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setDraft({ ...draft, mini_max_dicts: opt.value })}
+                          className="py-1 px-1.5 rounded-lg border text-center cursor-pointer transition-all font-medium text-[11px]"
+                          style={{
+                            background: active ? "var(--accent-soft)" : "var(--bg-app)",
+                            borderColor: active ? "var(--accent)" : "var(--border-subtle)",
+                            color: active ? "var(--accent-text)" : "var(--text-primary)",
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
               {/* Light / Dark Mode + Default Window Mode */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <div className="grid grid-cols-2 gap-2">
                 <label className="space-y-1 block">
-                  <span style={{ color: "var(--text-secondary)" }}>明暗模式</span>
+                  <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                    明暗模式
+                  </span>
                   <select
                     value={draft.theme}
                     onChange={(e) => updateAppearanceDraft({ theme: e.target.value })}
-                    className={inputCls}
+                    className={compactInputCls}
                     style={inputStyle}
                   >
-                    <option value="system">跟随系统（自动）</option>
+                    <option value="system">跟随系统</option>
                     <option value="light">亮色模式</option>
                     <option value="dark">暗色模式</option>
                   </select>
                 </label>
 
                 <label className="space-y-1 block">
-                  <span style={{ color: "var(--text-secondary)" }}>默认唤起形态</span>
+                  <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                    默认唤起形态
+                  </span>
                   <select
                     value={draft.default_window_mode}
                     onChange={(e) =>
                       setDraft({ ...draft, default_window_mode: e.target.value })
                     }
-                    className={inputCls}
+                    className={compactInputCls}
                     style={inputStyle}
                   >
-                    <option value="mini">迷你悬浮卡片（推荐）</option>
+                    <option value="mini">迷你悬浮卡片</option>
                     <option value="workspace">完整双栏工作台</option>
                   </select>
                 </label>
-              </div>
-
-              {/* Mini mode visible dictionary count (1..3) */}
-              <div className="space-y-2 pt-1">
-                <div style={{ color: "var(--text-secondary)" }}>
-                  迷你模式展开词典数量（超出部分可在工作台查看全部）
-                </div>
-                <div className="grid grid-cols-3 gap-2">
-                  {[
-                    { value: 1, label: "1 本", desc: "默认精简" },
-                    { value: 2, label: "2 本", desc: "双词典对照" },
-                    { value: 3, label: "3 本", desc: "最多 3 本" },
-                  ].map((opt) => {
-                    const currentVal = Math.min(3, Math.max(1, draft.mini_max_dicts || 1));
-                    const active = currentVal === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => setDraft({ ...draft, mini_max_dicts: opt.value })}
-                        className="py-2 px-2 rounded-xl border text-center cursor-pointer transition-all"
-                        style={{
-                          background: active ? "var(--accent-soft)" : "var(--bg-app)",
-                          borderColor: active ? "var(--accent)" : "var(--border-subtle)",
-                          color: active ? "var(--accent-text)" : "var(--text-primary)",
-                        }}
-                      >
-                        <div className="font-semibold">{opt.label}</div>
-                        <div className="opacity-70 mt-0.5 text-[11px]">{opt.desc}</div>
-                      </button>
-                    );
-                  })}
-                </div>
               </div>
             </div>
 
             {/* Tray & Shortcut Behavior */}
             <div
-              className="rounded-xl border p-4 space-y-3.5"
+              className="rounded-xl border p-3 space-y-2.5"
               style={{ background: "var(--bg-card)", borderColor: "var(--border-subtle)" }}
             >
-              <div className="font-semibold text-sm">托盘常驻与快捷键</div>
+              <div className="font-semibold text-xs">托盘常驻与快捷键</div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <label className="space-y-1 block">
-                  <span style={{ color: "var(--text-secondary)" }}>全局唤起快捷键（留空可禁用）</span>
+                  <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                    全局快捷键（留空禁用）
+                  </span>
                   <input
                     type="text"
                     value={draft.hotkey}
                     onChange={(e) => setDraft({ ...draft, hotkey: e.target.value })}
-                    placeholder="例如 Alt+Space 或 Ctrl+Alt+D"
-                    className={`${inputCls} font-mono`}
+                    placeholder="Alt+Space / Ctrl+Alt+D"
+                    className={`${compactInputCls} font-mono`}
                     style={inputStyle}
                   />
                 </label>
 
                 <label className="space-y-1 block">
-                  <span style={{ color: "var(--text-secondary)" }}>托盘深度休眠（释放 WebView 内存）</span>
+                  <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                    托盘深度休眠
+                  </span>
                   <select
                     value={draft.sleep_after_minutes}
                     onChange={(e) =>
@@ -537,37 +545,37 @@ export function SettingsView({
                         sleep_after_minutes: Number(e.target.value),
                       })
                     }
-                    className={inputCls}
+                    className={compactInputCls}
                     style={inputStyle}
                   >
-                    <option value={1}>隐藏 1 分钟后释放（最省内存）</option>
+                    <option value={1}>隐藏 1 分钟后释放</option>
                     <option value={3}>隐藏 3 分钟后释放（推荐）</option>
                     <option value={10}>隐藏 10 分钟后释放</option>
-                    <option value={0}>永不销毁窗口（秒开优先）</option>
+                    <option value={0}>永不销毁窗口（秒开）</option>
                   </select>
                 </label>
               </div>
 
               {runtimeInfo?.hotkey_error && (
-                <div className="px-3 py-2 rounded-lg text-xs bg-amber-500/12 text-amber-600 dark:text-amber-400">
+                <div className="px-2.5 py-1.5 rounded-lg text-[11px] bg-amber-500/12 text-amber-600 dark:text-amber-400">
                   {runtimeInfo.hotkey_error}
                 </div>
               )}
 
-              <div className="pt-1 space-y-2.5">
+              <div className="space-y-1.5 pt-0.5 text-[11px]">
                 {(!runtimeInfo || runtimeInfo.platform === "windows") && (
-                  <label className="flex items-center gap-2.5 cursor-pointer">
+                  <label className="flex items-center gap-2 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={draft.auto_start}
                       onChange={(e) => setDraft({ ...draft, auto_start: e.target.checked })}
                       className="accent-blue-600"
                     />
-                    <span>Windows 开机自动启动并静默最小化到系统托盘（无需管理员权限）</span>
+                    <span>开机自动启动并静默最小化到系统托盘</span>
                   </label>
                 )}
 
-                <label className="flex items-center gap-2.5 cursor-pointer">
+                <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={draft.start_minimized}
@@ -576,7 +584,7 @@ export function SettingsView({
                     }
                     className="accent-blue-600"
                   />
-                  <span>每次手动启动时也直接隐藏到托盘</span>
+                  <span>手动启动时也直接隐藏到托盘</span>
                 </label>
               </div>
             </div>

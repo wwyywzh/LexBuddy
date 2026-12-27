@@ -96,6 +96,12 @@ export interface VocabItem {
   created_at: string;
 }
 
+export interface VocabImportResult {
+  added: number;
+  skipped: number;
+  total: number;
+}
+
 export interface UpdateCheckResult {
   current_version: string;
   latest_version: string;

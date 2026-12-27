@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   ArrowLeft,
   ChevronDown,
   ChevronRight,
   Clock,
+  Download,
   Maximize2,
   Minimize2,
   Pin,
@@ -12,6 +14,7 @@ import {
   Settings,
   Star,
   Trash2,
+  Upload,
   Volume2,
   X,
 } from "lucide-react";
@@ -58,6 +61,9 @@ export default function App() {
   const [dictionaries, setDictionaries] = useState<DictionaryInfo[]>([]);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [vocab, setVocab] = useState<VocabItem[]>([]);
+  const [vocabStatus, setVocabStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [vocabBusy, setVocabBusy] = useState(false);
+  const vocabTimerRef = useRef<number | null>(null);
   const [hasUpdateBadge, setHasUpdateBadge] = useState(false);
 
   // Search & Lookup state
@@ -100,7 +106,7 @@ export default function App() {
     setVocab(voc);
   }, []);
 
-  // Appearance sync: light/dark + color palette + font size tier
+  // Appearance sync: light/dark + color palette + font size tier + Windows taskbar/tray icon
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {
@@ -109,11 +115,14 @@ export default function App() {
       document.documentElement.classList.toggle("dark", dark);
       document.documentElement.setAttribute("data-palette", activePalette);
       document.documentElement.setAttribute("data-font-size", activeFontSize);
+      if (config !== null) {
+        api.setThemeIcon(activePalette, dark).catch(() => {});
+      }
     };
     apply();
     media.addEventListener("change", apply);
     return () => media.removeEventListener("change", apply);
-  }, [activeThemePref, activePalette, activeFontSize]);
+  }, [config, activeThemePref, activePalette, activeFontSize]);
 
   // Initial load + consume one-shot PendingOpen target + silent update check
   useEffect(() => {
@@ -362,6 +371,80 @@ export default function App() {
     setVocab(voc);
   };
 
+  useEffect(() => {
+    return () => {
+      if (vocabTimerRef.current !== null) {
+        window.clearTimeout(vocabTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showVocabStatus = (ok: boolean, msg: string) => {
+    if (vocabTimerRef.current !== null) {
+      window.clearTimeout(vocabTimerRef.current);
+    }
+    setVocabStatus({ ok, msg });
+    vocabTimerRef.current = window.setTimeout(() => {
+      setVocabStatus(null);
+      vocabTimerRef.current = null;
+    }, 3200);
+  };
+
+  const handleImportVocab = async () => {
+    setVocabStatus(null);
+    try {
+      const selected = await openDialog({
+        multiple: false,
+        title: "导入生词本 (.txt / .csv / .json)",
+        filters: [
+          { name: "生词表文件", extensions: ["txt", "csv", "json"] },
+          { name: "所有文件", extensions: ["*"] },
+        ],
+      });
+      if (!selected) return;
+      const path = Array.isArray(selected) ? selected[0] : selected;
+      if (!path) return;
+
+      setVocabBusy(true);
+      const res = await api.importVocabFile(path);
+      const voc = await api.listVocab();
+      setVocab(voc);
+      showVocabStatus(
+        true,
+        `导入完成：新增 ${res.added} 个生词，跳过 ${res.skipped} 个重复词（当前共 ${res.total} 个）`,
+      );
+    } catch (e) {
+      showVocabStatus(false, `导入失败: ${String(e)}`);
+    } finally {
+      setVocabBusy(false);
+    }
+  };
+
+  const handleExportVocab = async () => {
+    if (vocab.length === 0) return;
+    setVocabStatus(null);
+    try {
+      const target = await saveDialog({
+        title: "导出生词本",
+        defaultPath: "lexbuddy-vocab.txt",
+        filters: [
+          { name: "文本词表 (*.txt)", extensions: ["txt"] },
+          { name: "CSV 表格 (*.csv)", extensions: ["csv"] },
+          { name: "JSON 备份 (*.json)", extensions: ["json"] },
+        ],
+      });
+      if (!target) return;
+
+      setVocabBusy(true);
+      const count = await api.exportVocabFile(target);
+      showVocabStatus(true, `已导出 ${count} 个生词到 ${target}`);
+    } catch (e) {
+      showVocabStatus(false, `导出失败: ${String(e)}`);
+    } finally {
+      setVocabBusy(false);
+    }
+  };
+
   const speakTts = (text: string, lang: "en-US" | "en-GB") => {
     if (!text.trim() || !("speechSynthesis" in window)) return;
     window.speechSynthesis.cancel();
@@ -515,51 +598,101 @@ export default function App() {
       <div className="flex-1 flex min-h-0">
         {/* ==================== Main Content Switcher ==================== */}
         {nav === "vocab" ? (
-          <div className="flex-1 overflow-y-auto p-5 space-y-4">
-            <div className="flex items-start justify-between gap-2">
+          <div className="flex-1 overflow-y-auto p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
-                <h2 className="text-base font-bold">生词本</h2>
-                <p className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>
-                  收藏的重点词汇保存在本地 SQLite 中，点击词条可立即回查释义。
+                <h2 className="text-base font-bold">生词本 ({vocab.length})</h2>
+                <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
+                  支持导入/导出 TXT、CSV、JSON 词表，点击词条可立即回查释义。
                 </p>
               </div>
-              <button
-                onClick={() => setNav("lookup")}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer shrink-0 hover:opacity-85"
-                style={{ background: "var(--bg-tag)", color: "var(--text-secondary)" }}
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                返回查词
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  onClick={handleImportVocab}
+                  disabled={vocabBusy}
+                  title="支持 .txt（每行一词或 word\tnote）、.csv、.json"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer hover:opacity-85 disabled:opacity-50"
+                  style={{
+                    background: "var(--bg-card)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  导入
+                </button>
+                <button
+                  onClick={handleExportVocab}
+                  disabled={vocabBusy || vocab.length === 0}
+                  title={vocab.length === 0 ? "暂无生词可导出" : "导出为 .txt / .csv / .json"}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer hover:opacity-85 disabled:opacity-45"
+                  style={{
+                    background: "var(--bg-card)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  导出
+                </button>
+                <button
+                  onClick={() => setNav("lookup")}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer hover:opacity-85"
+                  style={{ background: "var(--bg-tag)", color: "var(--text-secondary)" }}
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  返回查词
+                </button>
+              </div>
             </div>
+
+            {vocabStatus && (
+              <div
+                className={`px-3 py-2 rounded-lg text-xs ${
+                  vocabStatus.ok
+                    ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                    : "bg-rose-500/12 text-rose-500"
+                }`}
+              >
+                {vocabStatus.msg}
+              </div>
+            )}
+
             {vocab.length === 0 ? (
               <div
                 className="rounded-2xl border border-dashed p-10 text-center text-xs"
                 style={{ borderColor: "var(--border-strong)", color: "var(--text-muted)" }}
               >
-                还没有收藏生词。在查词结果右上角点击星标即可加入生词本。
+                还没有收藏生词。在查词结果右上角点击星标，或点击上方「导入」批量导入词表。
               </div>
             ) : (
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 {vocab.map((v) => (
                   <div
                     key={v.word}
-                    className="rounded-xl border px-3.5 py-2.5 flex items-center justify-between gap-2"
+                    className="rounded-xl border px-3 py-2 flex items-center justify-between gap-2"
                     style={{
                       background: "var(--bg-card)",
                       borderColor: "var(--border-subtle)",
                     }}
                   >
-                    <button
-                      onClick={() => performLookup(v.word)}
-                      className="text-sm font-semibold hover:underline cursor-pointer text-left"
-                      style={{ color: "var(--accent-text)" }}
-                    >
-                      {v.word}
-                    </button>
+                    <div className="min-w-0 flex-1">
+                      <button
+                        onClick={() => performLookup(v.word)}
+                        className="text-sm font-semibold hover:underline cursor-pointer text-left truncate block max-w-full"
+                        style={{ color: "var(--accent-text)" }}
+                      >
+                        {v.word}
+                      </button>
+                      {v.note && (
+                        <div className="text-[11px] truncate mt-0.5" style={{ color: "var(--text-muted)" }}>
+                          {v.note}
+                        </div>
+                      )}
+                    </div>
                     <button
                       onClick={() => handleToggleVocab(v.word)}
-                      className="p-1.5 rounded-lg text-rose-500/80 hover:text-rose-500 cursor-pointer"
+                      className="p-1.5 rounded-lg text-rose-500/80 hover:text-rose-500 cursor-pointer shrink-0"
                       title="移出生词本"
                     >
                       <Trash2 className="w-3.5 h-3.5" />

@@ -5,6 +5,7 @@ pub mod db;
 pub mod mdx;
 pub mod net;
 pub mod paths;
+pub mod theme_icon;
 pub mod updater;
 
 use std::path::PathBuf;
@@ -23,7 +24,10 @@ use tauri::{
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::config::{AiConfig, AppConfig, NetworkConfig, UpdaterConfig};
-use crate::db::{Database, DefinitionResult, DictionaryInfo, HistoryItem, SuggestionItem, VocabItem};
+use crate::db::{
+    Database, DefinitionResult, DictionaryInfo, HistoryItem, SuggestionItem, VocabImportResult,
+    VocabItem,
+};
 use crate::paths::AppPaths;
 use crate::updater::{UpdateCheckResult, CURRENT_VERSION};
 
@@ -43,6 +47,7 @@ pub struct AppState {
     pub pending_open: Mutex<Option<PendingOpen>>,
     pub ai_cancel_tx: Mutex<tokio::sync::watch::Sender<String>>,
     pub ai_http_client: Mutex<Option<(NetworkConfig, reqwest::Client)>>,
+    pub current_is_dark: AtomicBool,
     pub allow_exit: AtomicBool,
 }
 
@@ -97,7 +102,7 @@ pub fn show_or_create_main_window(
     }
 
     // Re-create WebView window after deep-sleep destruction
-    let (default_mode, always_on_top) = app
+    let (default_mode, always_on_top, color_theme, is_dark) = app
         .try_state::<AppState>()
         .map(|s| {
             let cfg = s.config.lock().unwrap();
@@ -106,9 +111,11 @@ pub fn show_or_create_main_window(
                     .map(|m| m.to_string())
                     .unwrap_or_else(|| cfg.default_window_mode.clone()),
                 cfg.always_on_top,
+                cfg.color_theme.clone(),
+                s.current_is_dark.load(Ordering::SeqCst),
             )
         })
-        .unwrap_or_else(|| ("mini".to_string(), false));
+        .unwrap_or_else(|| ("mini".to_string(), false, "cobalt".to_string(), false));
 
     // Store one-shot target state so the freshly mounted React app applies the exact mode & tab
     if let Some(state) = app.try_state::<AppState>() {
@@ -137,6 +144,7 @@ pub fn show_or_create_main_window(
         .build()
     {
         attach_window_behaviors(&win, app.clone());
+        theme_icon::apply_app_icon(app, &color_theme, is_dark);
         let _ = win.set_focus();
     }
 }
@@ -287,8 +295,21 @@ fn save_config(app: AppHandle, state: State<'_, AppState>, new_config: AppConfig
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_always_on_top(new_config.always_on_top);
     }
+    let is_dark = state.current_is_dark.load(Ordering::SeqCst);
+    theme_icon::apply_app_icon(&app, &new_config.color_theme, is_dark);
 
     Ok(new_config)
+}
+
+#[tauri::command]
+fn set_theme_icon(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    color_theme: String,
+    is_dark: bool,
+) {
+    state.current_is_dark.store(is_dark, Ordering::SeqCst);
+    theme_icon::apply_app_icon(&app, &color_theme, is_dark);
 }
 
 #[tauri::command]
@@ -422,6 +443,31 @@ fn toggle_vocab(state: State<'_, AppState>, word: String, note: Option<String>) 
 #[tauri::command]
 fn list_vocab(state: State<'_, AppState>) -> Result<Vec<VocabItem>, String> {
     state.db.list_vocab().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn export_vocab_file(state: State<'_, AppState>, path: String) -> Result<usize, String> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        db.export_vocab_to_file(PathBuf::from(&path).as_path())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_vocab_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<VocabImportResult, String> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        db.import_vocab_from_file(PathBuf::from(&path).as_path())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -566,6 +612,8 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
     let should_start_minimized = start_minimized_arg || config.start_minimized;
     let initial_mode = config.default_window_mode.clone();
     let initial_pinned = config.always_on_top;
+    let initial_color_theme = config.color_theme.clone();
+    let initial_is_dark = config.theme == "dark";
 
     let (ai_cancel_tx, _) = tokio::sync::watch::channel(String::new());
 
@@ -583,6 +631,7 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
         pending_open: Mutex::new(None),
         ai_cancel_tx: Mutex::new(ai_cancel_tx),
         ai_http_client: Mutex::new(None),
+        current_is_dark: AtomicBool::new(initial_is_dark),
         allow_exit: AtomicBool::new(false),
     };
 
@@ -647,7 +696,7 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
             let quit_i = MenuItem::with_id(app, "quit", "退出 LexBuddy", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &mini_i, &work_i, &update_i, &quit_i])?;
 
-            let mut tray_builder = TrayIconBuilder::new()
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&menu)
                 .tooltip("LexBuddy 词典（左键唤起查词）")
                 .show_menu_on_left_click(false)
@@ -675,8 +724,10 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
                     }
                 });
 
-            if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
+            if let Some(icon) = theme_icon::build_themed_icon(&initial_color_theme, initial_is_dark)
+                .or_else(|| app.default_window_icon().cloned())
+            {
+                tray_builder = tray_builder.icon(icon);
             }
             tray_builder.build(app)?;
 
@@ -692,6 +743,7 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
             // 4. Configure initial main window behavior
             if let Some(win) = app.get_webview_window("main") {
                 attach_window_behaviors(&win, app.handle().clone());
+                theme_icon::apply_app_icon(app.handle(), &initial_color_theme, initial_is_dark);
                 let _ = apply_window_mode_size(&win, &initial_mode);
                 let _ = win.set_always_on_top(initial_pinned);
                 if should_start_minimized {
@@ -740,6 +792,7 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
             save_config,
             set_window_mode,
             set_always_on_top,
+            set_theme_icon,
             hide_to_tray,
             import_mdx_files,
             scan_local_dicts,
@@ -753,6 +806,8 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
             clear_history,
             toggle_vocab,
             list_vocab,
+            export_vocab_file,
+            import_vocab_file,
             ask_ai_stream,
             cancel_ai_stream,
             test_ai_config,

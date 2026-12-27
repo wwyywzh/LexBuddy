@@ -11,6 +11,7 @@ import type {
   SuggestionItem,
   UpdateCheckResult,
   UpdaterConfig,
+  VocabImportResult,
   VocabItem,
 } from "../types";
 
@@ -24,6 +25,8 @@ export const api = {
     invoke<void>("set_window_mode", { mode }),
   setAlwaysOnTop: (pinned: boolean) =>
     invoke<void>("set_always_on_top", { pinned }),
+  setThemeIcon: (colorTheme: string, isDark: boolean) =>
+    invoke<void>("set_theme_icon", { colorTheme, isDark }),
   hideToTray: () => invoke<void>("hide_to_tray"),
 
   importMdxFiles: (paths: string[]) =>
@@ -47,6 +50,10 @@ export const api = {
   toggleVocab: (word: string, note = "") =>
     invoke<boolean>("toggle_vocab", { word, note }),
   listVocab: () => invoke<VocabItem[]>("list_vocab"),
+  exportVocabFile: (path: string) =>
+    invoke<number>("export_vocab_file", { path }),
+  importVocabFile: (path: string) =>
+    invoke<VocabImportResult>("import_vocab_file", { path }),
 
   askAiStream: (requestId: string, query: string, bypassCache = false) =>
     invoke<void>("ask_ai_stream", { requestId, query, bypassCache }),

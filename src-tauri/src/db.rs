@@ -59,6 +59,13 @@ pub struct VocabItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VocabImportResult {
+    pub added: usize,
+    pub skipped: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct MddMeta {
     stored_path: String,
     is_relative: bool,
@@ -745,6 +752,130 @@ impl Database {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    /// Export all vocabulary items to `.json`, `.csv`, or `.txt` based on file extension.
+    pub fn export_vocab_to_file(&self, path: &Path) -> Result<usize> {
+        let items = self.list_vocab()?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "txt".to_string());
+
+        let content = match ext.as_str() {
+            "json" => serde_json::to_string_pretty(&items)?,
+            "csv" => {
+                let mut out = String::from("\u{FEFF}word,note,created_at\r\n");
+                for item in &items {
+                    out.push_str(&csv_escape_field(&item.word));
+                    out.push(',');
+                    out.push_str(&csv_escape_field(&item.note));
+                    out.push(',');
+                    out.push_str(&csv_escape_field(&item.created_at));
+                    out.push_str("\r\n");
+                }
+                out
+            }
+            _ => {
+                let mut out = String::new();
+                for item in &items {
+                    let clean_note = item.note.replace(['\r', '\n', '\t'], " ");
+                    let clean_note = clean_note.trim();
+                    if clean_note.is_empty() {
+                        out.push_str(&item.word);
+                    } else {
+                        out.push_str(&item.word);
+                        out.push('\t');
+                        out.push_str(clean_note);
+                    }
+                    out.push('\n');
+                }
+                out
+            }
+        };
+
+        fs::write(path, content.as_bytes())
+            .with_context(|| format!("写入生词导出文件失败: {}", path.display()))?;
+        Ok(items.len())
+    }
+
+    /// Import vocabulary items from `.json`, `.csv`, or `.txt` with case-insensitive deduplication.
+    pub fn import_vocab_from_file(&self, path: &Path) -> Result<VocabImportResult> {
+        if !path.is_file() {
+            bail!("文件不存在: {}", path.display());
+        }
+        let raw_bytes = fs::read(path)
+            .with_context(|| format!("读取生词文件失败: {}", path.display()))?;
+        let text = decode_vocab_text(&raw_bytes);
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let parsed_items = parse_vocab_import_text(&text, &ext)?;
+        if parsed_items.is_empty() {
+            let total = self.list_vocab().map(|v| v.len()).unwrap_or(0);
+            return Ok(VocabImportResult {
+                added: 0,
+                skipped: 0,
+                total,
+            });
+        }
+
+        let mut conn = self.write_conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let mut existing_lower: HashSet<String> = {
+            let mut stmt = tx.prepare("SELECT word FROM vocab")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.filter_map(|r| r.ok())
+                .map(|w| w.trim().to_lowercase())
+                .collect()
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+
+        {
+            let mut insert_stmt = tx.prepare(
+                "INSERT INTO vocab (word, note, created_at) VALUES (?1, ?2, ?3)",
+            )?;
+            for item in parsed_items {
+                let word = item.word.trim().to_string();
+                if word.is_empty() {
+                    continue;
+                }
+                let lower = word.to_lowercase();
+                if !existing_lower.insert(lower) {
+                    skipped += 1;
+                    continue;
+                }
+                let created = if item.created_at.trim().is_empty() {
+                    now.clone()
+                } else {
+                    item.created_at.trim().to_string()
+                };
+                insert_stmt.execute(params![word, item.note.trim(), created])?;
+                added += 1;
+            }
+        }
+
+        let total: i64 = tx.query_row("SELECT COUNT(*) FROM vocab", [], |r| r.get(0))?;
+        tx.commit()?;
+
+        Ok(VocabImportResult {
+            added,
+            skipped,
+            total: total.max(0) as usize,
+        })
+    }
+
     pub fn get_ai_cache(&self, query_key: &str) -> Option<String> {
         let conn = self.read_conn.lock().unwrap();
         conn.query_row(
@@ -772,6 +903,169 @@ impl Database {
         conn.execute("DELETE FROM ai_cache", [])?;
         Ok(())
     }
+}
+
+fn csv_escape_field(val: &str) -> String {
+    if val.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", val.replace('"', "\"\""))
+    } else {
+        val.to_string()
+    }
+}
+
+fn decode_vocab_text(bytes: &[u8]) -> String {
+    let raw = match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            let (cow, _, _) = encoding_rs::GBK.decode(bytes);
+            cow.into_owned()
+        }
+    };
+    raw.trim_start_matches('\u{FEFF}').to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonVocabEntry {
+    word: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum JsonVocabShape {
+    Items(Vec<JsonVocabEntry>),
+    Words(Vec<String>),
+    Wrapped { vocab: Vec<JsonVocabEntry> },
+}
+
+fn parse_csv_rows(text: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut current_row = Vec::new();
+    let mut current_cell = String::new();
+    let mut chars = text.chars().peekable();
+    let mut in_quotes = false;
+
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    current_cell.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                current_cell.push(c);
+            }
+        } else {
+            match c {
+                '"' if current_cell.is_empty() => {
+                    in_quotes = true;
+                }
+                ',' => {
+                    current_row.push(std::mem::take(&mut current_cell));
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    current_row.push(std::mem::take(&mut current_cell));
+                    rows.push(std::mem::take(&mut current_row));
+                }
+                '\n' => {
+                    current_row.push(std::mem::take(&mut current_cell));
+                    rows.push(std::mem::take(&mut current_row));
+                }
+                _ => current_cell.push(c),
+            }
+        }
+    }
+    if !current_cell.is_empty() || !current_row.is_empty() {
+        current_row.push(current_cell);
+        rows.push(current_row);
+    }
+    rows
+}
+
+fn parse_vocab_import_text(text: &str, ext: &str) -> Result<Vec<VocabItem>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if ext == "json" || trimmed.starts_with('[') || trimmed.starts_with('{') {
+        if let Ok(shape) = serde_json::from_str::<JsonVocabShape>(trimmed) {
+            let items = match shape {
+                JsonVocabShape::Items(list) | JsonVocabShape::Wrapped { vocab: list } => list
+                    .into_iter()
+                    .map(|e| VocabItem {
+                        word: e.word,
+                        note: e.note,
+                        created_at: e.created_at,
+                    })
+                    .collect(),
+                JsonVocabShape::Words(words) => words
+                    .into_iter()
+                    .map(|w| VocabItem {
+                        word: w,
+                        note: String::new(),
+                        created_at: String::new(),
+                    })
+                    .collect(),
+            };
+            return Ok(items);
+        }
+        if ext == "json" {
+            bail!("JSON 格式无效，请确认文件为生词数组或 LexBuddy 导出的 JSON 备份");
+        }
+    }
+
+    if ext == "csv" {
+        let rows = parse_csv_rows(trimmed);
+        let mut items = Vec::new();
+        for (idx, row) in rows.into_iter().enumerate() {
+            let word = row.first().map(|s| s.trim()).unwrap_or("");
+            if word.is_empty() {
+                continue;
+            }
+            if idx == 0 && (word.eq_ignore_ascii_case("word") || word == "单词") {
+                continue;
+            }
+            let note = row.get(1).map(|s| s.trim().to_string()).unwrap_or_default();
+            let created_at = row.get(2).map(|s| s.trim().to_string()).unwrap_or_default();
+            items.push(VocabItem {
+                word: word.to_string(),
+                note,
+                created_at,
+            });
+        }
+        return Ok(items);
+    }
+
+    // Plain TXT: one entry per line (`word` or `word\tnote`)
+    let mut items = Vec::new();
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (word, note) = if let Some((w, n)) = line.split_once('\t') {
+            (w.trim(), n.trim())
+        } else {
+            (line, "")
+        };
+        if !word.is_empty() {
+            items.push(VocabItem {
+                word: word.to_string(),
+                note: note.to_string(),
+                created_at: String::new(),
+            });
+        }
+    }
+    Ok(items)
 }
 
 /// Only allow safe dictionary static asset extensions for loose files next to `.mdx`.
@@ -1060,6 +1354,76 @@ mod tests {
         assert_eq!(defs[0].redirected_from.as_deref(), Some("guide_alias"));
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_vocab_export_and_import_formats() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lexbuddy_vocab_io_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data"))?;
+
+        let paths = AppPaths {
+            exe_path: dir.join("LexBuddy.exe"),
+            exe_dir: dir.clone(),
+            data_dir: dir.join("data"),
+            webview_dir: dir.join("data/webview2"),
+            local_dicts_dir: dir.join("dicts"),
+            db_path: dir.join("data/lexbuddy.db"),
+            config_path: dir.join("data/config.json"),
+            is_portable: true,
+        };
+
+        let db = Database::open(paths.clone())?;
+        assert!(db.toggle_vocab("ephemeral", "short-lived, \"fleeting\"")?);
+        assert!(db.toggle_vocab("pragmatic", "practical")?);
+
+        let csv_path = dir.join("out.csv");
+        let json_path = dir.join("out.json");
+        let txt_path = dir.join("out.txt");
+
+        assert_eq!(db.export_vocab_to_file(&csv_path)?, 2);
+        assert_eq!(db.export_vocab_to_file(&json_path)?, 2);
+        assert_eq!(db.export_vocab_to_file(&txt_path)?, 2);
+
+        // Import into a fresh database and verify deduplication + notes
+        let dir2 = std::env::temp_dir().join(format!("lexbuddy_vocab_io2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir2);
+        fs::create_dir_all(dir2.join("data"))?;
+        let db2 = Database::open(AppPaths {
+            exe_path: dir2.join("LexBuddy.exe"),
+            exe_dir: dir2.clone(),
+            data_dir: dir2.join("data"),
+            webview_dir: dir2.join("data/webview2"),
+            local_dicts_dir: dir2.join("dicts"),
+            db_path: dir2.join("data/lexbuddy.db"),
+            config_path: dir2.join("data/config.json"),
+            is_portable: true,
+        })?;
+
+        let res_csv = db2.import_vocab_from_file(&csv_path)?;
+        assert_eq!(res_csv.added, 2);
+        assert_eq!(res_csv.skipped, 0);
+        assert_eq!(res_csv.total, 2);
+
+        let list = db2.list_vocab()?;
+        let eph = list.iter().find(|v| v.word == "ephemeral").unwrap();
+        assert_eq!(eph.note, "short-lived, \"fleeting\"");
+
+        // Re-importing JSON + extra TXT words should skip duplicates case-insensitively
+        let res_json = db2.import_vocab_from_file(&json_path)?;
+        assert_eq!(res_json.added, 0);
+        assert_eq!(res_json.skipped, 2);
+
+        let extra_txt = dir2.join("extra.txt");
+        fs::write(&extra_txt, "# comment\nPRAGMATIC\nubiquitous\tfound everywhere\n")?;
+        let res_txt = db2.import_vocab_from_file(&extra_txt)?;
+        assert_eq!(res_txt.added, 1);
+        assert_eq!(res_txt.skipped, 1);
+        assert_eq!(res_txt.total, 3);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
         Ok(())
     }
 }
