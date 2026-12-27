@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   ArrowLeft,
+  BookOpen,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -12,6 +13,7 @@ import {
   Palette,
   RefreshCw,
   Save,
+  Settings2,
   Sparkles,
   Trash2,
 } from "lucide-react";
@@ -286,33 +288,14 @@ export function SettingsView({
 
   return (
     <div className="h-full flex flex-col min-h-0">
-      {/* Sub-tabs */}
+      {/* Top Action Header */}
       <div
-        className="px-5 pt-4 pb-3 border-b flex flex-wrap items-center justify-between gap-2"
+        className="px-4 py-2.5 border-b flex items-center justify-between gap-2 shrink-0"
         style={{ borderColor: "var(--border-subtle)" }}
       >
-        <div className="flex flex-wrap items-center gap-1 text-xs">
-          {(
-            [
-              ["general", "外观与常规"],
-              ["dictionaries", "词典管理"],
-              ["network", "网络代理"],
-              ["ai", "OpenAI API"],
-              ["updater", "在线升级"],
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              onClick={() => setSection(key)}
-              className="px-2.5 py-1.5 rounded-lg font-medium cursor-pointer transition-colors"
-              style={{
-                background: section === key ? "var(--accent-soft)" : "transparent",
-                color: section === key ? "var(--accent-text)" : "var(--text-muted)",
-              }}
-            >
-              {label}
-            </button>
-          ))}
+        <div className="flex items-center gap-2 text-xs font-semibold">
+          <Settings2 className="w-4 h-4" style={{ color: "var(--accent)" }} />
+          <span>设置中心</span>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
@@ -329,7 +312,7 @@ export function SettingsView({
           <button
             onClick={handleSave}
             disabled={saving}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer hover:opacity-90 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer hover:opacity-90 disabled:opacity-50"
             style={{ background: "var(--accent)" }}
           >
             <Save className="w-3.5 h-3.5" />
@@ -338,31 +321,68 @@ export function SettingsView({
         </div>
       </div>
 
-      {toast && (
-        <div
-          className={`mx-5 mt-3 px-3 py-2 rounded-lg text-xs ${
-            toast.ok
-              ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
-              : "bg-rose-500/12 text-rose-500"
-          }`}
+      {/* Left Vertical Tabs + Right Stretchable Content */}
+      <div className="flex-1 flex min-h-0">
+        <aside
+          className="w-32 sm:w-36 shrink-0 border-r p-1.5 flex flex-col gap-1 overflow-y-auto"
+          style={{
+            background: "var(--bg-sidebar)",
+            borderColor: "var(--border-subtle)",
+          }}
         >
-          {toast.msg}
-        </div>
-      )}
+          {(
+            [
+              ["general", "外观与常规", Palette],
+              ["dictionaries", "词典管理", BookOpen],
+              ["network", "网络代理", Globe],
+              ["ai", "OpenAI API", Sparkles],
+              ["updater", "在线升级", Download],
+            ] as const
+          ).map(([key, label, Icon]) => {
+            const active = section === key;
+            return (
+              <button
+                key={key}
+                onClick={() => setSection(key)}
+                className="w-full px-2 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5 text-left cursor-pointer transition-colors"
+                style={{
+                  background: active ? "var(--accent-soft)" : "transparent",
+                  color: active ? "var(--accent-text)" : "var(--text-muted)",
+                }}
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{label}</span>
+              </button>
+            );
+          })}
+        </aside>
 
-      {/* Body */}
-      {section === "dictionaries" ? (
-        <div className="flex-1 min-h-0">
-          <DictionaryLibrary
-            dictionaries={dictionaries}
-            runtimeInfo={runtimeInfo}
-            onRefresh={onRefreshDictionaries}
-          />
-        </div>
-      ) : (
-      <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5 text-xs">
-        {section === "general" && (
-          <div className="space-y-2.5 max-w-2xl">
+        <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+          {toast && (
+            <div
+              className={`mx-4 mt-3 px-3 py-2 rounded-lg text-xs shrink-0 ${
+                toast.ok
+                  ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                  : "bg-rose-500/12 text-rose-500"
+              }`}
+            >
+              {toast.msg}
+            </div>
+          )}
+
+          {/* Body */}
+          {section === "dictionaries" ? (
+            <div className="flex-1 min-h-0">
+              <DictionaryLibrary
+                dictionaries={dictionaries}
+                runtimeInfo={runtimeInfo}
+                onRefresh={onRefreshDictionaries}
+              />
+            </div>
+          ) : (
+            <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5 text-xs">
+              {section === "general" && (
+                <div className="w-full space-y-2.5">
             {/* Appearance: Color Themes + Font Size + Dark Mode + Mini Dict Count */}
             <div
               className="rounded-xl border p-3 space-y-2.5"
@@ -443,8 +463,12 @@ export function SettingsView({
                 </div>
 
                 <div className="space-y-1">
-                  <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                    迷你模式展开词典数
+                  <div
+                    className="text-[11px]"
+                    style={{ color: "var(--text-secondary)" }}
+                    title="按词典管理中的排序展示前 N 本命中词典，未命中自动顺延"
+                  >
+                    迷你展开词典数（按排序顺延）
                   </div>
                   <div className="grid grid-cols-3 gap-1">
                     {[
@@ -592,7 +616,7 @@ export function SettingsView({
         )}
 
         {section === "network" && (
-          <div className="space-y-4 max-w-2xl">
+          <div className="w-full space-y-3">
             <div
               className="rounded-xl border p-4 space-y-4"
               style={{ background: "var(--bg-card)", borderColor: "var(--border-subtle)" }}
@@ -747,7 +771,7 @@ export function SettingsView({
         )}
 
         {section === "ai" && (
-          <div className="space-y-4 max-w-2xl">
+          <div className="w-full space-y-3">
             <div
               className="rounded-xl border p-4 space-y-3.5"
               style={{ background: "var(--bg-card)", borderColor: "var(--border-subtle)" }}
@@ -965,7 +989,7 @@ export function SettingsView({
         )}
 
         {section === "updater" && (
-          <div className="space-y-4 max-w-2xl">
+          <div className="w-full space-y-3">
             {/* Portable Runtime Status */}
             {runtimeInfo && (
               <div
@@ -1169,8 +1193,10 @@ export function SettingsView({
             </div>
           </div>
         )}
+            </div>
+          )}
+        </div>
       </div>
-      )}
     </div>
   );
 }

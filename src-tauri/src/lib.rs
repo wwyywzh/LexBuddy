@@ -76,6 +76,17 @@ fn attach_window_behaviors(window: &WebviewWindow, app_handle: AppHandle) {
     });
 }
 
+const MINI_WINDOW_SIZE: (f64, f64) = (520.0, 560.0);
+const WORKSPACE_WINDOW_SIZE: (f64, f64) = (900.0, 600.0);
+
+fn window_size_for_mode(mode: &str) -> (f64, f64) {
+    if mode == "workspace" {
+        WORKSPACE_WINDOW_SIZE
+    } else {
+        MINI_WINDOW_SIZE
+    }
+}
+
 pub fn show_or_create_main_window(
     app: &AppHandle,
     target_mode: Option<&str>,
@@ -125,16 +136,12 @@ pub fn show_or_create_main_window(
         });
     }
 
-    let (w, h) = if default_mode == "workspace" {
-        (900.0, 600.0)
-    } else {
-        (430.0, 540.0)
-    };
+    let (w, h) = window_size_for_mode(&default_mode);
 
     if let Ok(win) = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("LexBuddy")
         .inner_size(w, h)
-        .min_inner_size(380.0, 360.0)
+        .min_inner_size(420.0, 380.0)
         .decorations(false)
         .resizable(true)
         .center()
@@ -166,11 +173,7 @@ pub fn toggle_main_window(app: &AppHandle) {
 }
 
 fn apply_window_mode_size(win: &WebviewWindow, mode: &str) -> Result<(), String> {
-    let (w, h) = if mode == "workspace" {
-        (900.0, 600.0)
-    } else {
-        (430.0, 540.0)
-    };
+    let (w, h) = window_size_for_mode(mode);
     win.set_size(Size::Logical(LogicalSize::new(w, h)))
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -412,11 +415,19 @@ async fn suggest_words(
 }
 
 #[tauri::command]
-async fn lookup_word(state: State<'_, AppState>, word: String) -> Result<Vec<DefinitionResult>, String> {
+async fn lookup_word(
+    state: State<'_, AppState>,
+    word: String,
+    record_history: Option<bool>,
+) -> Result<Vec<DefinitionResult>, String> {
     let db = state.db.clone();
-    tokio::task::spawn_blocking(move || db.lookup_word(&word).map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| e.to_string())?
+    let rec = record_history.unwrap_or(true);
+    tokio::task::spawn_blocking(move || {
+        db.lookup_word_with_options(&word, rec)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

@@ -492,6 +492,14 @@ impl Database {
     /// Look up a word across all enabled dictionaries, resolving ALL duplicate keys and
     /// `@@@LINK=` redirects cleanly with cycle detection and record deduplication.
     pub fn lookup_word(&self, word: &str) -> Result<Vec<DefinitionResult>> {
+        self.lookup_word_with_options(word, true)
+    }
+
+    pub fn lookup_word_with_options(
+        &self,
+        word: &str,
+        record_history: bool,
+    ) -> Result<Vec<DefinitionResult>> {
         let trimmed = word.trim();
         if trimmed.is_empty() {
             return Ok(Vec::new());
@@ -598,7 +606,7 @@ impl Database {
         }
 
         // Record in lookup history (strictly non-blocking so imports holding write_conn never stall lookups)
-        if !trimmed.is_empty() {
+        if record_history && !trimmed.is_empty() {
             self.record_history_nonblocking(trimmed);
         }
 
@@ -1424,6 +1432,64 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_lookup_respects_sort_order_and_skips_misses() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lexbuddy_order_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data"))?;
+        fs::create_dir_all(dir.join("dicts"))?;
+
+        let paths = AppPaths {
+            exe_path: dir.join("LexBuddy.exe"),
+            exe_dir: dir.clone(),
+            data_dir: dir.join("data"),
+            webview_dir: dir.join("data/webview2"),
+            local_dicts_dir: dir.join("dicts"),
+            db_path: dir.join("data/lexbuddy.db"),
+            config_path: dir.join("data/config.json"),
+            is_portable: true,
+        };
+
+        let make_dict = |filename: &str, title: &str, entries: &[(&str, &[u8])]| -> Result<PathBuf> {
+            let p = dir.join("dicts").join(filename);
+            let bytes = build_synthetic_mdict_v2(title, false, entries)?;
+            fs::write(&p, bytes)?;
+            Ok(p)
+        };
+
+        let p1 = make_dict("d1.mdx", "Dict1", &[("other", b"<b>other</b>\0")])?;
+        let p2 = make_dict("d2.mdx", "Dict2", &[("target", b"<b>from2</b>\0")])?;
+        let p3 = make_dict("d3.mdx", "Dict3", &[("unrelated", b"<b>x</b>\0")])?;
+        let p4 = make_dict("d4.mdx", "Dict4", &[("target", b"<b>from4</b>\0")])?;
+
+        let db = Database::open(paths)?;
+        let i1 = db.import_mdx(&p1)?;
+        let i2 = db.import_mdx(&p2)?;
+        let i3 = db.import_mdx(&p3)?;
+        let i4 = db.import_mdx(&p4)?;
+
+        // Order: [Dict1(miss), Dict2(hit), Dict3(miss), Dict4(hit)] -> returns [Dict2, Dict4]
+        let defs = db.lookup_word("target")?;
+        assert_eq!(
+            defs.iter().map(|d| d.dict_name.as_str()).collect::<Vec<_>>(),
+            vec!["Dict2", "Dict4"]
+        );
+
+        // Reorder to [Dict4, Dict3, Dict2, Dict1] -> returns [Dict4, Dict2]
+        db.reorder_dictionaries(&[i4.id, i3.id, i2.id, i1.id])?;
+        let defs_reordered = db.lookup_word("target")?;
+        assert_eq!(
+            defs_reordered
+                .iter()
+                .map(|d| d.dict_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Dict4", "Dict2"]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

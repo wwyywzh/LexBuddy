@@ -42,8 +42,8 @@ export const api = {
 
   suggestWords: (query: string, limit = 24) =>
     invoke<SuggestionItem[]>("suggest_words", { query, limit }),
-  lookupWord: (word: string) =>
-    invoke<DefinitionResult[]>("lookup_word", { word }),
+  lookupWord: (word: string, recordHistory = true) =>
+    invoke<DefinitionResult[]>("lookup_word", { word, recordHistory }),
   getHistory: (limit = 50) => invoke<HistoryItem[]>("get_history", { limit }),
   clearHistory: () => invoke<void>("clear_history"),
 

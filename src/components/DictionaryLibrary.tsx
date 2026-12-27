@@ -132,7 +132,7 @@ export function DictionaryLibrary({
   };
 
   return (
-    <div className="h-full overflow-y-auto p-5 space-y-4">
+    <div className="h-full w-full overflow-y-auto p-3.5 space-y-3">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-base font-bold">词典库管理</h2>

@@ -59,6 +59,7 @@ export default function App() {
   >({});
 
   const [dictionaries, setDictionaries] = useState<DictionaryInfo[]>([]);
+  const [dictsLoaded, setDictsLoaded] = useState(false);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [vocab, setVocab] = useState<VocabItem[]>([]);
   const [vocabStatus, setVocabStatus] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -102,6 +103,7 @@ export default function App() {
       api.listVocab(),
     ]);
     setDictionaries(dicts);
+    setDictsLoaded(true);
     setHistory(hist);
     setVocab(voc);
   }, []);
@@ -483,10 +485,38 @@ export default function App() {
     setNav("settings");
   };
 
+  const handleRefreshDictionaries = useCallback(async () => {
+    await refreshData();
+    if (!activeQuery) return;
+    const seq = ++lookupSeqRef.current;
+    try {
+      const defs = await api.lookupWord(activeQuery, false);
+      if (seq === lookupSeqRef.current) {
+        setDefinitions(defs);
+      }
+    } catch {
+      // Ignore refresh lookup errors
+    }
+  }, [activeQuery, refreshData]);
+
+  const orderedDefinitions = useMemo(() => {
+    if (!dictsLoaded) return definitions;
+    const orderMap = new Map<number, number>();
+    dictionaries.forEach((d, idx) => {
+      if (d.enabled) orderMap.set(d.id, idx);
+    });
+    return definitions
+      .filter((def) => orderMap.has(def.dict_id))
+      .slice()
+      .sort((a, b) => (orderMap.get(a.dict_id) ?? 0) - (orderMap.get(b.dict_id) ?? 0));
+  }, [definitions, dictionaries, dictsLoaded]);
+
   const enabledDictCount = dictionaries.filter((d) => d.enabled).length;
   const miniLimit = Math.min(3, Math.max(1, config?.mini_max_dicts ?? 1));
-  const visibleDefinitions = mode === "mini" ? definitions.slice(0, miniLimit) : definitions;
-  const hiddenMiniCount = mode === "mini" ? Math.max(0, definitions.length - miniLimit) : 0;
+  const visibleDefinitions =
+    mode === "mini" ? orderedDefinitions.slice(0, miniLimit) : orderedDefinitions;
+  const hiddenMiniCount =
+    mode === "mini" ? Math.max(0, orderedDefinitions.length - miniLimit) : 0;
 
   return (
     <div
@@ -709,7 +739,7 @@ export default function App() {
               runtimeInfo={runtimeInfo}
               dictionaries={dictionaries}
               initialSection={settingsSection}
-              onRefreshDictionaries={refreshData}
+              onRefreshDictionaries={handleRefreshDictionaries}
               onConfigSaved={(saved) => {
                 setConfig(saved);
                 setAppearancePreview({});
