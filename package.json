@@ -1,11 +1,12 @@
 {
   "name": "lexbuddy",
   "private": true,
-  "version": "0.1.4",
+  "version": "0.1.5",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
+    "verify:csp": "node scripts/verify-csp.mjs",
+    "build": "npm run verify:csp && tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri"
   },

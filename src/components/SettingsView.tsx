@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  ArrowLeft,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -15,24 +16,29 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../lib/tauri";
+import { DictionaryLibrary } from "./DictionaryLibrary";
 import type {
   AppConfig,
   ColorTheme,
+  DictionaryInfo,
   FontSizeTier,
   RuntimeInfo,
   UpdateCheckResult,
   UpdateProgressEvent,
 } from "../types";
 
-export type SettingsSection = "general" | "network" | "ai" | "updater";
+export type SettingsSection = "general" | "dictionaries" | "network" | "ai" | "updater";
 
 interface SettingsViewProps {
   config: AppConfig;
   runtimeInfo: RuntimeInfo | null;
+  dictionaries: DictionaryInfo[];
   initialSection?: SettingsSection;
+  onRefreshDictionaries: () => Promise<void>;
   onConfigSaved: (cfg: AppConfig) => void;
   onPreviewAppearance: (patch: Partial<Pick<AppConfig, "theme" | "color_theme" | "font_size">>) => void;
   onResetPreview: () => void;
+  onBack?: () => void;
 }
 
 const COLOR_THEMES: { id: ColorTheme; label: string; desc: string; swatch: string; surface: string }[] = [
@@ -69,10 +75,13 @@ const PROXY_PRESETS = [
 export function SettingsView({
   config,
   runtimeInfo,
+  dictionaries,
   initialSection = "general",
+  onRefreshDictionaries,
   onConfigSaved,
   onPreviewAppearance,
   onResetPreview,
+  onBack,
 }: SettingsViewProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [draft, setDraft] = useState<AppConfig>(config);
@@ -92,9 +101,42 @@ export function SettingsView({
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const prevConfigRef = useRef<AppConfig>(config);
 
   useEffect(() => {
-    setDraft(config);
+    const prev = prevConfigRef.current;
+    prevConfigRef.current = config;
+
+    // Preserve unsaved form edits when only titlebar flags (`always_on_top` / `default_window_mode`)
+    // change externally while Settings is open (e.g. clicking Pin or Expand/Mini in the header).
+    const onlyTitlebarChanged =
+      prev.theme === config.theme &&
+      prev.color_theme === config.color_theme &&
+      prev.font_size === config.font_size &&
+      prev.hotkey === config.hotkey &&
+      prev.sleep_after_minutes === config.sleep_after_minutes &&
+      prev.start_minimized === config.start_minimized &&
+      prev.auto_start === config.auto_start &&
+      prev.mini_max_dicts === config.mini_max_dicts &&
+      JSON.stringify(prev.network) === JSON.stringify(config.network) &&
+      JSON.stringify(prev.ai) === JSON.stringify(config.ai) &&
+      JSON.stringify(prev.updater) === JSON.stringify(config.updater);
+
+    if (onlyTitlebarChanged) {
+      setDraft((cur) => ({
+        ...cur,
+        always_on_top:
+          cur.always_on_top === prev.always_on_top
+            ? config.always_on_top
+            : cur.always_on_top,
+        default_window_mode:
+          cur.default_window_mode === prev.default_window_mode
+            ? config.default_window_mode
+            : cur.default_window_mode,
+      }));
+    } else {
+      setDraft(config);
+    }
   }, [config]);
 
   useEffect(() => {
@@ -251,6 +293,7 @@ export function SettingsView({
           {(
             [
               ["general", "外观与常规"],
+              ["dictionaries", "词典管理"],
               ["network", "网络代理"],
               ["ai", "OpenAI API"],
               ["updater", "在线升级"],
@@ -270,15 +313,27 @@ export function SettingsView({
           ))}
         </div>
 
-        <button
-          onClick={handleSave}
-          disabled={saving}
-          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer hover:opacity-90 disabled:opacity-50"
-          style={{ background: "var(--accent)" }}
-        >
-          <Save className="w-3.5 h-3.5" />
-          {saving ? "保存中..." : "保存设置"}
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onBack && (
+            <button
+              onClick={onBack}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer hover:opacity-85"
+              style={{ background: "var(--bg-tag)", color: "var(--text-secondary)" }}
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              返回查词
+            </button>
+          )}
+          <button
+            onClick={handleSave}
+            disabled={saving}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer hover:opacity-90 disabled:opacity-50"
+            style={{ background: "var(--accent)" }}
+          >
+            <Save className="w-3.5 h-3.5" />
+            {saving ? "保存中..." : "保存设置"}
+          </button>
+        </div>
       </div>
 
       {toast && (
@@ -294,6 +349,15 @@ export function SettingsView({
       )}
 
       {/* Body */}
+      {section === "dictionaries" ? (
+        <div className="flex-1 min-h-0">
+          <DictionaryLibrary
+            dictionaries={dictionaries}
+            runtimeInfo={runtimeInfo}
+            onRefresh={onRefreshDictionaries}
+          />
+        </div>
+      ) : (
       <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
         {section === "general" && (
           <div className="space-y-4 max-w-2xl">
@@ -407,6 +471,39 @@ export function SettingsView({
                     <option value="workspace">完整双栏工作台</option>
                   </select>
                 </label>
+              </div>
+
+              {/* Mini mode visible dictionary count (1..3) */}
+              <div className="space-y-2 pt-1">
+                <div style={{ color: "var(--text-secondary)" }}>
+                  迷你模式展开词典数量（超出部分可在工作台查看全部）
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {[
+                    { value: 1, label: "1 本", desc: "默认精简" },
+                    { value: 2, label: "2 本", desc: "双词典对照" },
+                    { value: 3, label: "3 本", desc: "最多 3 本" },
+                  ].map((opt) => {
+                    const currentVal = Math.min(3, Math.max(1, draft.mini_max_dicts || 1));
+                    const active = currentVal === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setDraft({ ...draft, mini_max_dicts: opt.value })}
+                        className="py-2 px-2 rounded-xl border text-center cursor-pointer transition-all"
+                        style={{
+                          background: active ? "var(--accent-soft)" : "var(--bg-app)",
+                          borderColor: active ? "var(--accent)" : "var(--border-subtle)",
+                          color: active ? "var(--accent-text)" : "var(--text-primary)",
+                        }}
+                      >
+                        <div className="font-semibold">{opt.label}</div>
+                        <div className="opacity-70 mt-0.5 text-[11px]">{opt.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
@@ -1065,6 +1162,7 @@ export function SettingsView({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }

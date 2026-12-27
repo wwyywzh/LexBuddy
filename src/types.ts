@@ -35,6 +35,7 @@ export interface AppConfig {
   auto_start: boolean;
   default_window_mode: "mini" | "workspace" | string;
   always_on_top: boolean;
+  mini_max_dicts: number;
   network: NetworkConfig;
   ai: AiConfig;
   updater: UpdaterConfig;
@@ -42,7 +43,7 @@ export interface AppConfig {
 
 export interface PendingOpen {
   mode: "mini" | "workspace" | string | null;
-  settings_section: "general" | "network" | "ai" | "updater" | string | null;
+  settings_section: "general" | "dictionaries" | "network" | "ai" | "updater" | string | null;
 }
 
 export interface RuntimeInfo {

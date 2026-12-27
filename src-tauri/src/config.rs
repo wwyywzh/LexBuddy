@@ -90,6 +90,8 @@ pub struct AppConfig {
     /// "mini" | "workspace"
     pub default_window_mode: String,
     pub always_on_top: bool,
+    /// Number of dictionaries to show in mini mode (clamped to 1..=3)
+    pub mini_max_dicts: u32,
     pub network: NetworkConfig,
     pub ai: AiConfig,
     pub updater: UpdaterConfig,
@@ -107,6 +109,7 @@ impl Default for AppConfig {
             auto_start: false,
             default_window_mode: "mini".to_string(),
             always_on_top: false,
+            mini_max_dicts: 1,
             network: NetworkConfig::default(),
             ai: AiConfig::default(),
             updater: UpdaterConfig::default(),
@@ -115,10 +118,15 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn normalized(mut self) -> Self {
+        self.mini_max_dicts = self.mini_max_dicts.clamp(1, 3);
+        self
+    }
+
     pub fn load(path: &Path) -> Self {
         match fs::read_to_string(path) {
-            Ok(raw) => match serde_json::from_str(&raw) {
-                Ok(cfg) => cfg,
+            Ok(raw) => match serde_json::from_str::<Self>(&raw) {
+                Ok(cfg) => cfg.normalized(),
                 Err(_) => {
                     // Preserve corrupted config before falling back to defaults
                     let mut bak_os = path.as_os_str().to_os_string();
@@ -180,10 +188,20 @@ mod tests {
 
         let loaded = AppConfig::load(&cfg_path);
         assert_eq!(loaded.hotkey, "Alt+Space");
+        assert_eq!(loaded.mini_max_dicts, 1);
 
         let bak_path = dir.join("config.json.bak");
         assert!(bak_path.is_file());
         assert_eq!(fs::read_to_string(&bak_path).unwrap(), "{ broken json ");
+
+        fs::write(&cfg_path, r#"{"mini_max_dicts": 0}"#).unwrap();
+        assert_eq!(AppConfig::load(&cfg_path).mini_max_dicts, 1);
+
+        fs::write(&cfg_path, r#"{"mini_max_dicts": 9}"#).unwrap();
+        assert_eq!(AppConfig::load(&cfg_path).mini_max_dicts, 3);
+
+        fs::write(&cfg_path, r#"{"mini_max_dicts": 2}"#).unwrap();
+        assert_eq!(AppConfig::load(&cfg_path).mini_max_dicts, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

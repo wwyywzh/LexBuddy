@@ -234,6 +234,7 @@ fn get_config(state: State<'_, AppState>) -> AppConfig {
 
 #[tauri::command]
 fn save_config(app: AppHandle, state: State<'_, AppState>, new_config: AppConfig) -> Result<AppConfig, String> {
+    let new_config = new_config.normalized();
     let (old_hotkey, old_autostart) = {
         let guard = state.config.lock().unwrap();
         (guard.hotkey.clone(), guard.auto_start)

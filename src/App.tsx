@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
-  BookOpen,
+  ArrowLeft,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -18,7 +18,6 @@ import {
 
 import { AiCard } from "./components/AiCard";
 import { BrandIcon } from "./components/BrandIcon";
-import { DictionaryLibrary } from "./components/DictionaryLibrary";
 import { MdxSandbox } from "./components/MdxSandbox";
 import { SettingsView, type SettingsSection } from "./components/SettingsView";
 import { api } from "./lib/tauri";
@@ -36,7 +35,7 @@ import type {
 } from "./types";
 
 type WindowMode = "mini" | "workspace";
-type NavTab = "lookup" | "library" | "vocab" | "settings";
+type NavTab = "lookup" | "vocab" | "settings";
 
 function looksLikeSentence(text: string): boolean {
   const trimmed = text.trim();
@@ -137,6 +136,7 @@ export default function App() {
         pending?.settings_section === "updater" ||
         pending?.settings_section === "ai" ||
         pending?.settings_section === "network" ||
+        pending?.settings_section === "dictionaries" ||
         pending?.settings_section === "general"
       ) {
         setNav("settings");
@@ -190,6 +190,7 @@ export default function App() {
           e.payload === "updater" ||
           e.payload === "ai" ||
           e.payload === "network" ||
+          e.payload === "dictionaries" ||
           e.payload === "general"
         ) {
           setSettingsSection(e.payload);
@@ -343,7 +344,6 @@ export default function App() {
 
   const switchMode = async (next: WindowMode) => {
     setMode(next);
-    if (next === "mini") setNav("lookup");
     setConfig((prev) => (prev ? { ...prev, default_window_mode: next } : prev));
     await api.setWindowMode(next);
   };
@@ -393,21 +393,17 @@ export default function App() {
   const openAiSettings = () => {
     setSettingsSection("ai");
     setNav("settings");
-    if (mode !== "workspace") {
-      switchMode("workspace");
-    }
   };
 
   const openLibrary = () => {
-    setNav("library");
-    if (mode !== "workspace") {
-      switchMode("workspace");
-    }
+    setSettingsSection("dictionaries");
+    setNav("settings");
   };
 
   const enabledDictCount = dictionaries.filter((d) => d.enabled).length;
-  const visibleDefinitions = mode === "mini" ? definitions.slice(0, 1) : definitions;
-  const hiddenMiniCount = mode === "mini" ? Math.max(0, definitions.length - 1) : 0;
+  const miniLimit = Math.min(3, Math.max(1, config?.mini_max_dicts ?? 1));
+  const visibleDefinitions = mode === "mini" ? definitions.slice(0, miniLimit) : definitions;
+  const hiddenMiniCount = mode === "mini" ? Math.max(0, definitions.length - miniLimit) : 0;
 
   return (
     <div
@@ -455,6 +451,33 @@ export default function App() {
           </button>
 
           <button
+            onClick={() => setNav((cur) => (cur === "vocab" ? "lookup" : "vocab"))}
+            title={nav === "vocab" ? "返回查词" : "生词本"}
+            className="p-1.5 rounded-md cursor-pointer transition-colors"
+            style={{
+              background: nav === "vocab" ? "var(--accent-soft)" : "transparent",
+              color: nav === "vocab" ? "var(--accent)" : "var(--text-muted)",
+            }}
+          >
+            <Star className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            onClick={() => setNav((cur) => (cur === "settings" ? "lookup" : "settings"))}
+            title={nav === "settings" ? "返回查词" : "设置（词典管理 / 外观 / 网络 / AI / 升级）"}
+            className="relative p-1.5 rounded-md cursor-pointer transition-colors"
+            style={{
+              background: nav === "settings" ? "var(--accent-soft)" : "transparent",
+              color: nav === "settings" ? "var(--accent)" : "var(--text-muted)",
+            }}
+          >
+            <Settings className="w-3.5 h-3.5" />
+            {hasUpdateBadge && (
+              <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-rose-500" />
+            )}
+          </button>
+
+          <button
             onClick={() => switchMode(mode === "mini" ? "workspace" : "mini")}
             title={mode === "mini" ? "展开完整工作台" : "切回迷你查词卡片"}
             className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium cursor-pointer transition-opacity hover:opacity-90"
@@ -490,61 +513,24 @@ export default function App() {
 
       {/* ==================== Body Area ==================== */}
       <div className="flex-1 flex min-h-0">
-        {/* Far-Left Navigation Rail (Workspace Mode Only) */}
-        {mode === "workspace" && (
-          <nav
-            className="w-16 shrink-0 border-r flex flex-col items-center py-3 gap-1.5"
-            style={{
-              background: "var(--bg-sidebar)",
-              borderColor: "var(--border-subtle)",
-            }}
-          >
-            {(
-              [
-                ["lookup", "查词", Search],
-                ["library", "词典", BookOpen],
-                ["vocab", "生词", Star],
-                ["settings", "设置", Settings],
-              ] as const
-            ).map(([id, label, Icon]) => {
-              const active = nav === id;
-              return (
-                <button
-                  key={id}
-                  onClick={() => setNav(id)}
-                  className="relative w-12 py-2 rounded-xl flex flex-col items-center gap-1 text-[11px] font-medium cursor-pointer transition-colors"
-                  style={{
-                    background: active ? "var(--accent-soft)" : "transparent",
-                    color: active ? "var(--accent-text)" : "var(--text-muted)",
-                  }}
-                >
-                  <Icon className="w-4 h-4" />
-                  <span>{label}</span>
-                  {id === "settings" && hasUpdateBadge && (
-                    <span className="absolute top-1.5 right-2.5 w-2 h-2 rounded-full bg-rose-500" />
-                  )}
-                </button>
-              );
-            })}
-          </nav>
-        )}
-
         {/* ==================== Main Content Switcher ==================== */}
-        {nav === "library" && mode === "workspace" ? (
-          <div className="flex-1 min-w-0">
-            <DictionaryLibrary
-              dictionaries={dictionaries}
-              runtimeInfo={runtimeInfo}
-              onRefresh={refreshData}
-            />
-          </div>
-        ) : nav === "vocab" && mode === "workspace" ? (
+        {nav === "vocab" ? (
           <div className="flex-1 overflow-y-auto p-5 space-y-4">
-            <div>
-              <h2 className="text-base font-bold">生词本</h2>
-              <p className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>
-                收藏的重点词汇保存在本地 SQLite 中，点击词条可立即回查释义。
-              </p>
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-base font-bold">生词本</h2>
+                <p className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>
+                  收藏的重点词汇保存在本地 SQLite 中，点击词条可立即回查释义。
+                </p>
+              </div>
+              <button
+                onClick={() => setNav("lookup")}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer shrink-0 hover:opacity-85"
+                style={{ background: "var(--bg-tag)", color: "var(--text-secondary)" }}
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                返回查词
+              </button>
             </div>
             {vocab.length === 0 ? (
               <div
@@ -583,12 +569,14 @@ export default function App() {
               </div>
             )}
           </div>
-        ) : nav === "settings" && mode === "workspace" && config ? (
+        ) : nav === "settings" && config ? (
           <div className="flex-1 min-w-0">
             <SettingsView
               config={config}
               runtimeInfo={runtimeInfo}
+              dictionaries={dictionaries}
               initialSection={settingsSection}
+              onRefreshDictionaries={refreshData}
               onConfigSaved={(saved) => {
                 setConfig(saved);
                 setAppearancePreview({});
@@ -598,6 +586,7 @@ export default function App() {
                 setAppearancePreview((prev) => ({ ...prev, ...patch }))
               }
               onResetPreview={resetAppearancePreview}
+              onBack={() => setNav("lookup")}
             />
           </div>
         ) : (
@@ -1004,7 +993,6 @@ export default function App() {
                     onClick={() => {
                       setSettingsSection("updater");
                       setNav("settings");
-                      if (mode !== "workspace") switchMode("workspace");
                     }}
                     className="cursor-pointer hover:underline inline-flex items-center gap-1"
                   >
