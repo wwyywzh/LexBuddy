@@ -110,7 +110,7 @@ export default function App() {
     setVocab(voc);
   }, []);
 
-  // Appearance sync: light/dark + color palette + font size tier + Windows taskbar/tray icon
+  // Appearance sync: light/dark + color palette + font size tier
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {
@@ -119,14 +119,19 @@ export default function App() {
       document.documentElement.classList.toggle("dark", dark);
       document.documentElement.setAttribute("data-palette", activePalette);
       document.documentElement.setAttribute("data-font-size", activeFontSize);
-      if (config !== null) {
-        api.setThemeIcon(activePalette, dark).catch(() => {});
-      }
     };
     apply();
     media.addEventListener("change", apply);
     return () => media.removeEventListener("change", apply);
-  }, [config, activeThemePref, activePalette, activeFontSize]);
+  }, [activeThemePref, activePalette, activeFontSize]);
+
+  // Only recolor the native window/taskbar/tray icon when theme or dark mode actually changes,
+  // not on unrelated config updates (pin, window mode, AI/network settings).
+  const hasConfigLoaded = config !== null;
+  useEffect(() => {
+    if (!hasConfigLoaded) return;
+    api.setThemeIcon(activePalette, isDark).catch(() => {});
+  }, [hasConfigLoaded, activePalette, isDark]);
 
   // Initial load + consume one-shot PendingOpen target + silent update check
   useEffect(() => {
@@ -1175,7 +1180,12 @@ export default function App() {
                 }}
               >
                 <span className="truncate">
-                  {config?.hotkey || "Alt+Space"} 唤起 · Esc 收回托盘
+                  {config
+                    ? config.hotkey.trim()
+                      ? `${config.hotkey} 唤起`
+                      : "快捷键已禁用"
+                    : "Alt+Space 唤起"}{" "}
+                  · Esc 收回托盘
                   {runtimeInfo?.is_portable ? " · 便携模式" : ""}
                 </span>
                 <div className="flex items-center gap-2.5 shrink-0">

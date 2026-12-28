@@ -524,6 +524,9 @@ fn set_theme_icon(
 ) {
     state.current_is_dark.store(is_dark, Ordering::SeqCst);
     theme_icon::apply_app_icon(&app, &color_theme, is_dark);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_background_color(Some(window_bg_color(is_dark)));
+    }
 }
 
 #[tauri::command]
@@ -588,6 +591,7 @@ fn show_win32_system_menu(hwnd: *mut std::ffi::c_void) {
     const TPM_RIGHTBUTTON: u32 = 0x0002;
     const TPM_RETURNCMD: u32 = 0x0100;
     const WM_SYSCOMMAND: u32 = 0x0112;
+    const WM_NULL: u32 = 0x0000;
     const SC_SIZE: u32 = 0xF000;
     const SC_MOVE: u32 = 0xF010;
     const SC_MINIMIZE: u32 = 0xF020;
@@ -673,6 +677,8 @@ fn show_win32_system_menu(hwnd: *mut std::ffi::c_void) {
             hwnd,
             std::ptr::null(),
         );
+        // Per TrackPopupMenu docs, post WM_NULL to finalize menu dismissal tracking.
+        let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
         if cmd > 0 {
             let _ = PostMessageW(hwnd, WM_SYSCOMMAND, cmd as usize, 0);
         }

@@ -360,7 +360,10 @@ pub fn parse_sha256_for_asset(checksums_text: &str, asset_name: &str) -> Option<
         let mut parts = trimmed.split_whitespace();
         let hash = parts.next()?;
         let name = parts.next()?.trim_start_matches('*');
-        if name.eq_ignore_ascii_case(asset_name) && hash.len() == 64 {
+        if name.eq_ignore_ascii_case(asset_name)
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return Some(hash.to_lowercase());
         }
     }
@@ -384,6 +387,12 @@ a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2  LexBuddy-0.2.0
         assert_eq!(
             parse_sha256_for_asset(txt, "LexBuddy-0.2.0-x64-setup.exe").as_deref(),
             Some("1111111111111111111111111111111111111111111111111111111111111111")
+        );
+
+        let bad_hex = "g1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2  LexBuddy-0.2.0-windows-x64-portable.exe";
+        assert_eq!(
+            parse_sha256_for_asset(bad_hex, "LexBuddy-0.2.0-windows-x64-portable.exe"),
+            None
         );
     }
 

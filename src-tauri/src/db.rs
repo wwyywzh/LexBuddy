@@ -245,26 +245,14 @@ impl Database {
         let mut conn = self.write_conn.lock().unwrap();
         let tx = conn.transaction()?;
 
-        // Replace existing entry if same mdx_path was previously imported
-        let existing_id: Option<i64> = tx
+        // Re-importing the same path keeps its existing id, sort_order, and enabled state.
+        let existing_row: Option<(i64, i64, i64)> = tx
             .query_row(
-                "SELECT id FROM dictionaries WHERE mdx_path = ?1",
+                "SELECT id, sort_order, enabled FROM dictionaries WHERE mdx_path = ?1",
                 params![stored_mdx],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .ok();
-
-        if let Some(old_id) = existing_id {
-            tx.execute("DELETE FROM dictionaries WHERE id = ?1", params![old_id])?;
-        }
-
-        let next_order: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM dictionaries",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
 
         let actual_entry_count = parsed
             .entries
@@ -273,27 +261,59 @@ impl Database {
             .count() as i64;
 
         let now = Utc::now().to_rfc3339();
-        tx.execute(
-            "INSERT INTO dictionaries (
-                name, description, mdx_path, is_relative, encoding,
-                record_blocks_json, mdd_meta_json, enabled, sort_order,
-                entry_count, file_size, indexed_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11)",
-            params![
-                parsed.header.title,
-                parsed.header.description,
-                stored_mdx,
-                if is_relative { 1 } else { 0 },
-                parsed.header.encoding,
-                record_blocks_json,
-                mdd_meta_json,
-                next_order,
-                actual_entry_count,
-                file_size,
-                now
-            ],
-        )?;
-        let dict_id = tx.last_insert_rowid();
+        let (dict_id, effective_order, effective_enabled) = if let Some((old_id, old_order, old_enabled)) = existing_row {
+            tx.execute("DELETE FROM entries WHERE dict_id = ?1", params![old_id])?;
+            tx.execute("DELETE FROM mdd_resources WHERE dict_id = ?1", params![old_id])?;
+            tx.execute(
+                "UPDATE dictionaries SET
+                    name = ?1, description = ?2, is_relative = ?3, encoding = ?4,
+                    record_blocks_json = ?5, mdd_meta_json = ?6, entry_count = ?7,
+                    file_size = ?8, indexed_at = ?9
+                 WHERE id = ?10",
+                params![
+                    parsed.header.title,
+                    parsed.header.description,
+                    if is_relative { 1 } else { 0 },
+                    parsed.header.encoding,
+                    record_blocks_json,
+                    mdd_meta_json,
+                    actual_entry_count,
+                    file_size,
+                    now,
+                    old_id
+                ],
+            )?;
+            (old_id, old_order, old_enabled != 0)
+        } else {
+            let next_order: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM dictionaries",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            tx.execute(
+                "INSERT INTO dictionaries (
+                    name, description, mdx_path, is_relative, encoding,
+                    record_blocks_json, mdd_meta_json, enabled, sort_order,
+                    entry_count, file_size, indexed_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11)",
+                params![
+                    parsed.header.title,
+                    parsed.header.description,
+                    stored_mdx,
+                    if is_relative { 1 } else { 0 },
+                    parsed.header.encoding,
+                    record_blocks_json,
+                    mdd_meta_json,
+                    next_order,
+                    actual_entry_count,
+                    file_size,
+                    now
+                ],
+            )?;
+            (tx.last_insert_rowid(), next_order, true)
+        };
 
         {
             let mut stmt = tx.prepare(
@@ -335,6 +355,7 @@ impl Database {
         }
 
         tx.commit()?;
+        crate::mdx::parser::clear_block_cache();
 
         Ok(DictionaryInfo {
             id: dict_id,
@@ -343,8 +364,8 @@ impl Database {
             mdx_path: stored_mdx,
             mdd_count: mdd_metas.len(),
             is_relative,
-            enabled: true,
-            sort_order: next_order,
+            enabled: effective_enabled,
+            sort_order: effective_order,
             entry_count: actual_entry_count,
             file_size,
             indexed_at: now,
@@ -355,11 +376,18 @@ impl Database {
     /// Scan the portable `dicts/` directory and auto-import any `.mdx` files not yet indexed.
     pub fn scan_local_dicts_dir(&self) -> Vec<DictionaryInfo> {
         let mut imported = Vec::new();
+        let norm_key = |s: &str| -> String {
+            if cfg!(windows) {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_string()
+            }
+        };
         let existing_paths: HashSet<String> = self
             .list_dictionaries()
             .unwrap_or_default()
             .into_iter()
-            .map(|d| d.mdx_path)
+            .map(|d| norm_key(&d.mdx_path))
             .collect();
 
         if let Ok(entries) = fs::read_dir(&self.paths.local_dicts_dir) {
@@ -375,7 +403,7 @@ impl Database {
                         .map(|c| normalize_path(&c))
                         .unwrap_or_else(|_| normalize_path(&p));
                     let (stored, _) = self.paths.to_stored_path(&abs);
-                    if !existing_paths.contains(&stored) {
+                    if !existing_paths.contains(&norm_key(&stored)) {
                         if let Ok(info) = self.import_mdx(&abs) {
                             imported.push(info);
                         }
@@ -456,27 +484,65 @@ impl Database {
             return Ok(Vec::new());
         }
         let upper_bound = format!("{}\u{10FFFF}", q);
-        let fetch_limit = (limit.saturating_mul(4)).max(limit).min(200) as i64;
         let conn = self.read_conn.lock().unwrap();
+
+        // Pass 1: pure single-word matches (no spaces/hyphens) so short prefixes like "go"
+        // surface "good"/"gold" instead of being crowded out by "go ahead"/"go back" phrases.
+        let pure_fetch_limit = (limit.saturating_mul(8)).clamp(64, 384) as i64;
         let mut stmt = conn.prepare(
             "SELECT e.word_lower, MIN(e.word) AS display_word, COUNT(DISTINCT e.dict_id) AS cnt
              FROM entries e
              INNER JOIN dictionaries d ON d.id = e.dict_id AND d.enabled = 1
              WHERE e.word_lower >= ?1 AND e.word_lower < ?2
+               AND instr(e.word_lower, ' ') = 0 AND instr(e.word_lower, '-') = 0
              GROUP BY e.word_lower
              ORDER BY e.word_lower ASC
              LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![q, upper_bound, fetch_limit], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                SuggestionItem {
-                    word: row.get(1)?,
-                    dict_count: row.get(2)?,
-                },
-            ))
-        })?;
-        let mut candidates: Vec<(String, SuggestionItem)> = rows.filter_map(|r| r.ok()).collect();
+        let mut candidates: Vec<(String, SuggestionItem)> = stmt
+            .query_map(params![q, upper_bound, pure_fetch_limit], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    SuggestionItem {
+                        word: row.get(1)?,
+                        dict_count: row.get(2)?,
+                    },
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        // Pass 2 (if single words didn't fill the list): include phrases/hyphenated entries too.
+        if candidates.len() < limit {
+            let fetch_limit = (limit.saturating_mul(4)).max(limit).min(200) as i64;
+            let mut stmt_all = conn.prepare(
+                "SELECT e.word_lower, MIN(e.word) AS display_word, COUNT(DISTINCT e.dict_id) AS cnt
+                 FROM entries e
+                 INNER JOIN dictionaries d ON d.id = e.dict_id AND d.enabled = 1
+                 WHERE e.word_lower >= ?1 AND e.word_lower < ?2
+                 GROUP BY e.word_lower
+                 ORDER BY e.word_lower ASC
+                 LIMIT ?3",
+            )?;
+            let extra: Vec<(String, SuggestionItem)> = stmt_all
+                .query_map(params![q, upper_bound, fetch_limit], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        SuggestionItem {
+                            word: row.get(1)?,
+                            dict_count: row.get(2)?,
+                        },
+                    ))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            for (low, item) in extra {
+                if !candidates.iter().any(|(existing, _)| existing == &low) {
+                    candidates.push((low, item));
+                }
+            }
+        }
+
         candidates.sort_by(|(a_low, _), (b_low, _)| {
             let a_exact = a_low != &q;
             let b_exact = b_low != &q;
@@ -816,6 +882,11 @@ impl Database {
         if !path.is_file() {
             bail!("文件不存在: {}", path.display());
         }
+        let meta = fs::metadata(path)?;
+        const MAX_VOCAB_IMPORT_BYTES: u64 = 16 * 1024 * 1024;
+        if meta.len() > MAX_VOCAB_IMPORT_BYTES {
+            bail!("生词文件过大（超过 16 MB），请选择 .txt / .csv / .json 生词表文件");
+        }
         let raw_bytes = fs::read(path)
             .with_context(|| format!("读取生词文件失败: {}", path.display()))?;
         let text = decode_vocab_text(&raw_bytes);
@@ -914,10 +985,21 @@ impl Database {
 }
 
 fn csv_escape_field(val: &str) -> String {
-    if val.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", val.replace('"', "\"\""))
+    // Mitigate spreadsheet formula injection when opened in Excel/WPS.
+    let guarded = if val
+        .trim_start()
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'))
+    {
+        format!("'{}", val)
     } else {
         val.to_string()
+    };
+    if guarded.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
     }
 }
 
@@ -1040,7 +1122,28 @@ fn parse_vocab_import_text(text: &str, ext: &str) -> Result<Vec<VocabItem>> {
                 continue;
             }
             if idx == 0 && (word.eq_ignore_ascii_case("word") || word == "单词") {
-                continue;
+                let col1_header = row
+                    .get(1)
+                    .map(|s| {
+                        let s = s.trim().to_ascii_lowercase();
+                        matches!(
+                            s.as_str(),
+                            "note" | "notes" | "definition" | "comment" | "备注" | "释义" | "笔记"
+                        )
+                    })
+                    .unwrap_or(false);
+                let col2_header = row
+                    .get(2)
+                    .map(|s| {
+                        matches!(
+                            s.trim().to_ascii_lowercase().as_str(),
+                            "created_at" | "created" | "date" | "time"
+                        )
+                    })
+                    .unwrap_or(false);
+                if col1_header || col2_header {
+                    continue;
+                }
             }
             let note = row.get(1).map(|s| s.trim().to_string()).unwrap_or_default();
             let created_at = row.get(2).map(|s| s.trim().to_string()).unwrap_or_default();
@@ -1489,6 +1592,132 @@ mod tests {
             vec!["Dict4", "Dict2"]
         );
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_suggest_words_prefers_single_words_on_short_prefix() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lexbuddy_suggest_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data"))?;
+        fs::create_dir_all(dir.join("dicts"))?;
+        let paths = AppPaths {
+            exe_path: dir.join("LexBuddy.exe"),
+            exe_dir: dir.clone(),
+            data_dir: dir.join("data"),
+            webview_dir: dir.join("data/webview2"),
+            local_dicts_dir: dir.join("dicts"),
+            db_path: dir.join("data/lexbuddy.db"),
+            config_path: dir.join("data/config.json"),
+            is_portable: true,
+        };
+        let mdx_path = dir.join("dicts/suggest.mdx");
+        let mut entries: Vec<(String, &[u8])> = (0..120)
+            .map(|i| (format!("go phrase {}", i), b"phrase\0" as &[u8]))
+            .collect();
+        entries.push(("good".to_string(), b"adj\0"));
+        entries.push(("gold".to_string(), b"n\0"));
+        let entry_refs: Vec<(&str, &[u8])> =
+            entries.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        fs::write(&mdx_path, build_synthetic_mdict_v2("Sug", false, &entry_refs)?)?;
+
+        let db = Database::open(paths)?;
+        db.import_mdx(&mdx_path)?;
+        let words: Vec<String> = db
+            .suggest_words("go", 10)?
+            .into_iter()
+            .map(|s| s.word)
+            .collect();
+        assert!(words.contains(&"good".to_string()), "missing good in {:?}", words);
+        assert!(words.contains(&"gold".to_string()), "missing gold in {:?}", words);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_reimport_preserves_order_enabled_and_clears_cache() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lexbuddy_reimport_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data"))?;
+        fs::create_dir_all(dir.join("dicts"))?;
+        let paths = AppPaths {
+            exe_path: dir.join("LexBuddy.exe"),
+            exe_dir: dir.clone(),
+            data_dir: dir.join("data"),
+            webview_dir: dir.join("data/webview2"),
+            local_dicts_dir: dir.join("dicts"),
+            db_path: dir.join("data/lexbuddy.db"),
+            config_path: dir.join("data/config.json"),
+            is_portable: true,
+        };
+        let p1 = dir.join("dicts/one.mdx");
+        let p2 = dir.join("dicts/two.mdx");
+        fs::write(&p1, build_synthetic_mdict_v2("One", false, &[("alpha", b"v1 alpha\0")])?)?;
+        fs::write(&p2, build_synthetic_mdict_v2("Two", false, &[("beta", b"v1 beta\0")])?)?;
+
+        let db = Database::open(paths)?;
+        let i1 = db.import_mdx(&p1)?;
+        let _i2 = db.import_mdx(&p2)?;
+        db.set_dictionary_enabled(i1.id, false)?;
+
+        // Populate block cache via a lookup before replacing the file in place.
+        db.set_dictionary_enabled(i1.id, true)?;
+        let before = db.lookup_word("alpha")?;
+        assert!(before[0].html.contains("v1 alpha"));
+        db.set_dictionary_enabled(i1.id, false)?;
+
+        fs::write(&p1, build_synthetic_mdict_v2("One Updated", false, &[("alpha", b"v2 alpha\0")])?)?;
+        let re = db.import_mdx(&p1)?;
+        assert_eq!(re.id, i1.id);
+        assert_eq!(re.sort_order, i1.sort_order);
+        assert!(!re.enabled, "re-import must keep disabled state");
+
+        db.set_dictionary_enabled(i1.id, true)?;
+        let after = db.lookup_word("alpha")?;
+        assert!(
+            after[0].html.contains("v2 alpha"),
+            "block cache returned stale content: {}",
+            after[0].html
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_vocab_csv_guards_and_size_limit() -> Result<()> {
+        assert_eq!(csv_escape_field("=HYPERLINK(\"x\")"), "\"'=HYPERLINK(\"\"x\"\")\"");
+        assert_eq!(csv_escape_field("+cmd"), "'+cmd");
+        assert_eq!(csv_escape_field("normal"), "normal");
+
+        // First row is a real word named "word" with a note -> must NOT be skipped as header.
+        let items = parse_vocab_import_text("word,hello world\n", "csv")?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].word, "word");
+        assert_eq!(items[0].note, "hello world");
+
+        // Actual LexBuddy header -> skipped.
+        let items_h = parse_vocab_import_text("word,note,created_at\nhello,hi,2026\n", "csv")?;
+        assert_eq!(items_h.len(), 1);
+        assert_eq!(items_h[0].word, "hello");
+
+        let dir = std::env::temp_dir().join(format!("lexbuddy_csv_size_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data"))?;
+        fs::write(dir.join("big.txt"), vec![b'a'; 17 * 1024 * 1024])?;
+        let db = Database::open(AppPaths {
+            exe_path: dir.join("LexBuddy.exe"),
+            exe_dir: dir.clone(),
+            data_dir: dir.join("data"),
+            webview_dir: dir.join("data/webview2"),
+            local_dicts_dir: dir.join("dicts"),
+            db_path: dir.join("data/lexbuddy.db"),
+            config_path: dir.join("data/config.json"),
+            is_portable: true,
+        })?;
+        assert!(db.import_vocab_from_file(&dir.join("big.txt")).is_err());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

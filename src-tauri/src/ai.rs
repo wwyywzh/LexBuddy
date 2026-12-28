@@ -237,9 +237,23 @@ pub fn build_chat_payload(
     (payload, applied_thinking)
 }
 
-fn is_unsupported_thinking_param_error(status: reqwest::StatusCode, _body: &str) -> bool {
+fn is_unsupported_thinking_param_error(status: reqwest::StatusCode, body: &str) -> bool {
     let code = status.as_u16();
-    code == 400 || code == 422
+    if code != 400 && code != 422 {
+        return false;
+    }
+    // Only retry without thinking params when the error actually mentions a thinking field.
+    // Generic 400/422 responses (model not found, context length, bad request schema) must not retry.
+    let lower = body.to_ascii_lowercase();
+    [
+        "reasoning_effort",
+        "reasoning",
+        "enable_thinking",
+        "thinking",
+        "think",
+    ]
+    .iter()
+    .any(|field| lower.contains(field))
 }
 
 fn is_unsupported_temperature_error(status: reqwest::StatusCode, body: &str) -> bool {
@@ -579,9 +593,8 @@ where
     }
 
     if let Some(err_msg) = sse_error {
-        if full_text.trim().is_empty() {
-            bail!("AI 接口返回错误: {}", err_msg);
-        }
+        // Never cache or present a partial prefix as a complete result when SSE ended with an error.
+        bail!("AI 流式输出中断（{}），结果可能不完整，请重试", err_msg);
     }
 
     // Automatic non-streaming fallback if streaming returned empty content or rejected `stream: true`.
@@ -945,6 +958,41 @@ mod tests {
         assert_eq!(err, "Invalid model id");
     }
 
+    #[test]
+    fn test_thinking_param_error_requires_thinking_field() {
+        let s400 = reqwest::StatusCode::BAD_REQUEST;
+        let s422 = reqwest::StatusCode::UNPROCESSABLE_ENTITY;
+        assert!(is_unsupported_thinking_param_error(
+            s400,
+            r#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#
+        ));
+        assert!(is_unsupported_thinking_param_error(
+            s422,
+            r#"[{"loc":["body","reasoning_effort"],"type":"extra_forbidden"}]"#
+        ));
+        assert!(is_unsupported_thinking_param_error(
+            s400,
+            "unknown parameter: enable_thinking"
+        ));
+        // Real errors unrelated to thinking fields must NOT trigger a blind retry.
+        assert!(!is_unsupported_thinking_param_error(
+            s400,
+            r#"{"error":{"message":"model 'foo-bar' does not exist"}}"#
+        ));
+        assert!(!is_unsupported_thinking_param_error(
+            s400,
+            r#"{"error":{"message":"maximum context length exceeded"}}"#
+        ));
+        assert!(!is_unsupported_thinking_param_error(
+            s400,
+            ""
+        ));
+        assert!(!is_unsupported_thinking_param_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "reasoning_effort"
+        ));
+    }
+
     #[tokio::test]
     async fn test_stream_and_non_stream_fallback_over_http() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -972,7 +1020,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         tokio::spawn(async move {
-            for _ in 0..12 {
+            for _ in 0..16 {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
@@ -1011,12 +1059,14 @@ mod tests {
                     let resp = if body.contains("html-endpoint") {
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html>Not API</html>".to_string()
                     } else if body.contains("\"reasoning_effort\"") {
-                        let err = r#"{"error":{"message":"unsupported"}}"#;
+                        let err = r#"{"error":{"message":"unsupported parameter reasoning_effort"}}"#;
                         format!(
                             "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             err.len(),
                             err
                         )
+                    } else if body.contains("sse-error") && body.contains("\"stream\":true") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"Partial prefix...\"}}]}\n\ndata: {\"error\":{\"message\":\"rate limit exceeded\"}}\n\n".to_string()
                     } else if body.contains("fallback-nonstream") && body.contains("\"stream\":true") {
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: [DONE]\n\n".to_string()
                     } else if body.contains("\"stream\":true") {
@@ -1100,9 +1150,9 @@ mod tests {
         assert_eq!(*cancel_rx.borrow(), "req-fresh");
         let mut fresh_chunks = Vec::new();
         let res4 = stream_ai_explanation(
-            db,
-            cfg1,
-            net,
+            db.clone(),
+            cfg1.clone(),
+            net.clone(),
             None,
             "req-fresh".to_string(),
             "fresh lookup".to_string(),
@@ -1115,6 +1165,33 @@ mod tests {
         assert!(!res4.cancelled);
         assert_eq!(res4.full_text, "Hello LexBuddy");
         assert_eq!(fresh_chunks.join(""), "Hello LexBuddy");
+
+        // 5. Mid-stream SSE error after partial text must fail and must NOT cache the truncated text.
+        let cache_cfg = AiConfig {
+            cache_enabled: true,
+            ..cfg1.clone()
+        };
+        let (tx5, _) = tokio::sync::watch::channel("req-sse-err".to_string());
+        let res5 = stream_ai_explanation(
+            db.clone(),
+            cache_cfg.clone(),
+            net.clone(),
+            None,
+            "req-sse-err".to_string(),
+            "sse-error".to_string(),
+            false,
+            tx5.subscribe(),
+            |_| {},
+        )
+        .await;
+        assert!(res5.is_err());
+        let err_key = make_ai_cache_key(
+            "sse-error",
+            &cache_cfg.model,
+            &cache_cfg.system_prompt,
+            cache_cfg.disable_thinking,
+        );
+        assert!(db.get_ai_cache(&err_key).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

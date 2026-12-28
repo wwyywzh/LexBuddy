@@ -267,6 +267,14 @@ export function SettingsView({
           updater: draft.updater,
           network: draft.network,
         });
+        // Keep unsaved edits in other tabs: update the baseline ref first so the [config]
+        // effect treats this as an external sync rather than resetting the whole draft.
+        prevConfigRef.current = saved;
+        setDraft((cur) => ({
+          ...cur,
+          updater: saved.updater,
+          network: saved.network,
+        }));
         onConfigSaved(saved);
       }
       await api.installPortableUpdate();
