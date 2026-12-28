@@ -29,7 +29,7 @@ import type {
   UpdateProgressEvent,
 } from "../types";
 
-export type SettingsSection = "general" | "dictionaries" | "network" | "ai" | "updater";
+export type SettingsSection = "general" | "dictionaries" | "ai" | "network" | "updater";
 
 interface SettingsViewProps {
   config: AppConfig;
@@ -348,8 +348,8 @@ export function SettingsView({
             [
               ["general", "外观与常规", Palette],
               ["dictionaries", "词典管理", BookOpen],
+              ["ai", "AI 配置", Sparkles],
               ["network", "网络代理", Globe],
-              ["ai", "OpenAI API", Sparkles],
               ["updater", "在线升级", Download],
             ] as const
           ).map(([key, label, Icon]) => {
@@ -813,7 +813,7 @@ export function SettingsView({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 font-semibold text-sm">
                   <Sparkles className="w-4 h-4" style={{ color: "var(--accent)" }} />
-                  <span>OpenAI Compatible API 配置</span>
+                  <span>AI 配置</span>
                 </div>
                 <label className="inline-flex items-center gap-2 cursor-pointer text-xs">
                   <input
