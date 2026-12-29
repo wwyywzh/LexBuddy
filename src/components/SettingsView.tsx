@@ -65,13 +65,6 @@ const AI_PRESETS = [
   { name: "OpenRouter", base_url: "https://openrouter.ai/api/v1", model: "openai/gpt-4o-mini" },
 ];
 
-const PROXY_PRESETS = [
-  { name: "Clash (7890)", url: "http://127.0.0.1:7890" },
-  { name: "Clash Verge (7897)", url: "http://127.0.0.1:7897" },
-  { name: "v2rayN SOCKS5 (10808)", url: "socks5://127.0.0.1:10808" },
-  { name: "v2rayN HTTP (10809)", url: "http://127.0.0.1:10809" },
-];
-
 export function SettingsView({
   config,
   runtimeInfo,
@@ -666,11 +659,11 @@ export function SettingsView({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 {(
                   [
-                    ["system", "跟随系统代理", "自动读取 Windows 系统代理设置"],
-                    ["direct", "直连网络", "忽略系统代理，直接访问目标"],
-                    ["custom", "自定义代理", "手动指定 HTTP 或 SOCKS5 地址"],
+                    ["system", "跟随系统代理"],
+                    ["direct", "直连网络"],
+                    ["custom", "自定义代理"],
                   ] as const
-                ).map(([modeKey, title, desc]) => {
+                ).map(([modeKey, title]) => {
                   const active = (draft.network?.proxy_mode || "system") === modeKey;
                   return (
                     <button
@@ -682,60 +675,37 @@ export function SettingsView({
                           network: { ...draft.network, proxy_mode: modeKey },
                         })
                       }
-                      className="p-3 rounded-xl border text-left cursor-pointer transition-all"
+                      className="px-3 py-2 rounded-xl border text-center cursor-pointer transition-all"
                       style={{
                         background: active ? "var(--accent-soft)" : "var(--bg-app)",
                         borderColor: active ? "var(--accent)" : "var(--border-subtle)",
                       }}
                     >
                       <div className="font-semibold">{title}</div>
-                      <div className="opacity-75 mt-0.5 text-[11px]">{desc}</div>
                     </button>
                   );
                 })}
               </div>
 
               {draft.network?.proxy_mode === "custom" && (
-                <div className="space-y-3 pt-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span style={{ color: "var(--text-muted)" }}>常用端口快捷填入：</span>
-                    {PROXY_PRESETS.map((p) => (
-                      <button
-                        key={p.name}
-                        type="button"
-                        onClick={() =>
-                          setDraft({
-                            ...draft,
-                            network: { ...draft.network, proxy_url: p.url },
-                          })
-                        }
-                        className="px-2 py-1 rounded-md cursor-pointer hover:opacity-85"
-                        style={{ background: "var(--bg-tag)", color: "var(--text-secondary)" }}
-                      >
-                        {p.name}
-                      </button>
-                    ))}
-                  </div>
-
-                  <label className="space-y-1 block">
-                    <span style={{ color: "var(--text-secondary)" }}>
-                      代理地址（支持 <code className="font-mono">http://</code>、<code className="font-mono">https://</code>、<code className="font-mono">socks5://</code>、<code className="font-mono">socks5h://</code>）
-                    </span>
-                    <input
-                      type="text"
-                      value={draft.network.proxy_url}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          network: { ...draft.network, proxy_url: e.target.value },
-                        })
-                      }
-                      placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808"
-                      className={`${inputCls} font-mono`}
-                      style={inputStyle}
-                    />
-                  </label>
-                </div>
+                <label className="space-y-1 block pt-1">
+                  <span style={{ color: "var(--text-secondary)" }}>
+                    代理地址（支持 <code className="font-mono">http://</code>、<code className="font-mono">https://</code>、<code className="font-mono">socks5://</code>、<code className="font-mono">socks5h://</code>）
+                  </span>
+                  <input
+                    type="text"
+                    value={draft.network.proxy_url}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        network: { ...draft.network, proxy_url: e.target.value },
+                      })
+                    }
+                    placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808"
+                    className={`${inputCls} font-mono`}
+                    style={inputStyle}
+                  />
+                </label>
               )}
 
               {/* Scope Toggles */}
