@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
-  ArrowLeft,
   BookOpen,
   CheckCircle2,
   Download,
@@ -16,6 +15,7 @@ import {
   Settings2,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { api } from "../lib/tauri";
 import { DictionaryLibrary } from "./DictionaryLibrary";
@@ -195,7 +195,11 @@ export function SettingsView({
     try {
       const saved = await api.saveConfig(draft);
       onConfigSaved(saved);
-      showToast(true, "设置已保存并立即生效");
+      if (onBack) {
+        onBack();
+      } else {
+        showToast(true, "设置已保存并立即生效");
+      }
     } catch (e) {
       showToast(false, String(e));
     } finally {
@@ -302,37 +306,31 @@ export function SettingsView({
 
   return (
     <div className="h-full flex flex-col min-h-0">
-      {/* Top Action Header */}
+      {/* Top Modal Header */}
       <div
         className="px-4 py-2.5 border-b flex items-center justify-between gap-2 shrink-0"
-        style={{ borderColor: "var(--border-subtle)" }}
+        style={{
+          background: "var(--bg-sidebar)",
+          borderColor: "var(--border-subtle)",
+        }}
       >
         <div className="flex items-center gap-2 text-xs font-semibold">
           <Settings2 className="w-4 h-4" style={{ color: "var(--accent)" }} />
           <span>设置中心</span>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {onBack && (
-            <button
-              onClick={onBack}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer hover:opacity-85"
-              style={{ background: "var(--bg-tag)", color: "var(--text-secondary)" }}
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              返回查词
-            </button>
-          )}
+        {onBack && (
           <button
-            onClick={handleSave}
-            disabled={saving}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer hover:opacity-90 disabled:opacity-50"
-            style={{ background: "var(--accent)" }}
+            type="button"
+            onClick={onBack}
+            title="取消并关闭"
+            aria-label="关闭设置"
+            className="p-1 rounded-md cursor-pointer transition-colors hover:opacity-80"
+            style={{ color: "var(--text-muted)" }}
           >
-            <Save className="w-3.5 h-3.5" />
-            {saving ? "保存中..." : isDirty ? "保存设置 *" : "保存设置"}
+            <X className="w-4 h-4" />
           </button>
-        </div>
+        )}
       </div>
 
       {/* Left Vertical Tabs + Right Stretchable Content */}
@@ -1249,6 +1247,36 @@ export function SettingsView({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Bottom Action Footer */}
+      <div
+        className="px-4 py-2.5 border-t flex items-center justify-end gap-2 shrink-0"
+        style={{
+          background: "var(--bg-sidebar)",
+          borderColor: "var(--border-subtle)",
+        }}
+      >
+        {onBack && (
+          <button
+            type="button"
+            onClick={onBack}
+            className="px-3.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-opacity hover:opacity-85"
+            style={{ background: "var(--bg-tag)", color: "var(--text-secondary)" }}
+          >
+            取消
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={handleSave}
+          disabled={saving}
+          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer transition-opacity hover:opacity-90 disabled:opacity-50"
+          style={{ background: "var(--accent)" }}
+        >
+          <Save className="w-3.5 h-3.5" />
+          {saving ? "保存中..." : isDirty ? "保存设置 *" : "保存设置"}
+        </button>
       </div>
     </div>
   );

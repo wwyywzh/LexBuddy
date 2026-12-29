@@ -35,7 +35,7 @@ import type {
 } from "./types";
 
 type WindowMode = "mini" | "workspace";
-type NavTab = "lookup" | "vocab" | "settings";
+type NavTab = "lookup" | "vocab";
 
 function looksLikeSentence(text: string): boolean {
   const trimmed = text.trim();
@@ -48,6 +48,7 @@ export default function App() {
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null);
   const [mode, setMode] = useState<WindowMode>("mini");
   const [nav, setNav] = useState<NavTab>("lookup");
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
   const [sidebarTab, setSidebarTab] = useState<"suggest" | "history">("suggest");
   const [isDark, setIsDark] = useState(false);
@@ -158,8 +159,8 @@ export default function App() {
         pending?.settings_section === "dictionaries" ||
         pending?.settings_section === "general"
       ) {
-        setNav("settings");
         setSettingsSection(pending.settings_section);
+        setSettingsOpen(true);
       }
       await refreshData();
 
@@ -221,14 +222,16 @@ export default function App() {
             ? "workspace"
             : "mini";
         setMode(target);
-        if (target === "mini") setNav("lookup");
+        if (target === "mini") {
+          setSettingsOpen(false);
+          setNav("lookup");
+        }
       }),
     );
 
     unlisteners.push(
       listen<string>("app://open-settings", (e) => {
         setMode("workspace");
-        setNav("settings");
         if (
           e.payload === "updater" ||
           e.payload === "ai" ||
@@ -238,6 +241,7 @@ export default function App() {
         ) {
           setSettingsSection(e.payload);
         }
+        setSettingsOpen(true);
       }),
     );
 
@@ -255,17 +259,20 @@ export default function App() {
         const active = document.activeElement;
         const tag = active?.tagName?.toUpperCase();
         // Let form controls in settings/sub-views handle Escape naturally
-        if (tag === "SELECT" || tag === "TEXTAREA" || (tag === "INPUT" && nav !== "lookup")) {
+        if (tag === "SELECT" || tag === "TEXTAREA" || (tag === "INPUT" && (settingsOpen || nav !== "lookup"))) {
           return;
         }
         e.preventDefault();
-        if (nav !== "lookup") {
+        if (settingsOpen) {
+          setSettingsOpen(false);
+        } else if (nav !== "lookup") {
           setNav("lookup");
         } else {
           api.hideToTray();
         }
       } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "l" || e.key.toLowerCase() === "k")) {
         e.preventDefault();
+        setSettingsOpen(false);
         setNav("lookup");
         setTimeout(() => {
           searchInputRef.current?.focus();
@@ -275,7 +282,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [nav]);
+  }, [nav, settingsOpen]);
 
   // Live prefix suggestions (debounced 80ms) with race-condition protection
   useEffect(() => {
@@ -338,6 +345,7 @@ export default function App() {
       const seq = ++lookupSeqRef.current;
       setQuery(cleaned);
       setActiveQuery(cleaned);
+      setSettingsOpen(false);
       setNav("lookup");
       setLookingUp(true);
 
@@ -500,12 +508,12 @@ export default function App() {
 
   const openAiSettings = () => {
     setSettingsSection("ai");
-    setNav("settings");
+    setSettingsOpen(true);
   };
 
   const openLibrary = () => {
     setSettingsSection("dictionaries");
-    setNav("settings");
+    setSettingsOpen(true);
   };
 
   const handleRefreshDictionaries = useCallback(async () => {
@@ -600,24 +608,27 @@ export default function App() {
           </button>
 
           <button
-            onClick={() => setNav((cur) => (cur === "vocab" ? "lookup" : "vocab"))}
+            onClick={() => {
+              setSettingsOpen(false);
+              setNav((cur) => (cur === "vocab" ? "lookup" : "vocab"));
+            }}
             title={nav === "vocab" ? "返回查词" : "生词本"}
             className="p-1.5 rounded-md cursor-pointer transition-colors"
             style={{
-              background: nav === "vocab" ? "var(--accent-soft)" : "transparent",
-              color: nav === "vocab" ? "var(--accent)" : "var(--text-muted)",
+              background: nav === "vocab" && !settingsOpen ? "var(--accent-soft)" : "transparent",
+              color: nav === "vocab" && !settingsOpen ? "var(--accent)" : "var(--text-muted)",
             }}
           >
             <Star className="w-3.5 h-3.5" />
           </button>
 
           <button
-            onClick={() => setNav((cur) => (cur === "settings" ? "lookup" : "settings"))}
-            title={nav === "settings" ? "返回查词" : "设置（词典管理 / 外观 / 网络 / AI / 升级）"}
+            onClick={() => setSettingsOpen((cur) => !cur)}
+            title={settingsOpen ? "关闭设置" : "设置（词典管理 / AI 配置 / 外观 / 网络 / 升级）"}
             className="relative p-1.5 rounded-md cursor-pointer transition-colors"
             style={{
-              background: nav === "settings" ? "var(--accent-soft)" : "transparent",
-              color: nav === "settings" ? "var(--accent)" : "var(--text-muted)",
+              background: settingsOpen ? "var(--accent-soft)" : "transparent",
+              color: settingsOpen ? "var(--accent)" : "var(--text-muted)",
             }}
           >
             <Settings className="w-3.5 h-3.5" />
@@ -769,29 +780,6 @@ export default function App() {
                 ))}
               </div>
             )}
-          </div>
-        ) : nav === "settings" && config ? (
-          <div className="flex-1 min-w-0">
-            <SettingsView
-              config={config}
-              runtimeInfo={runtimeInfo}
-              dictionaries={dictionaries}
-              initialSection={settingsSection}
-              onRefreshDictionaries={handleRefreshDictionaries}
-              onConfigSaved={(saved) => {
-                setConfig(saved);
-                if (saved.disable_mini_mode) {
-                  setMode("workspace");
-                }
-                setAppearancePreview({});
-                api.getRuntimeInfo().then(setRuntimeInfo).catch(() => {});
-              }}
-              onPreviewAppearance={(patch) =>
-                setAppearancePreview((prev) => ({ ...prev, ...patch }))
-              }
-              onResetPreview={resetAppearancePreview}
-              onBack={() => setNav("lookup")}
-            />
           </div>
         ) : (
           /* ==================== Lookup View (Both Mini & Workspace) ==================== */
@@ -1201,7 +1189,7 @@ export default function App() {
                   <button
                     onClick={() => {
                       setSettingsSection("updater");
-                      setNav("settings");
+                      setSettingsOpen(true);
                     }}
                     className="cursor-pointer hover:underline inline-flex items-center gap-1"
                   >
@@ -1218,6 +1206,50 @@ export default function App() {
           </div>
         )}
       </div>
+
+      {/* ==================== Settings Popup Modal ==================== */}
+      {settingsOpen && config && (
+        <div
+          className="fixed inset-0 top-10 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/40 backdrop-blur-[2px]"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              setSettingsOpen(false);
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="设置中心"
+            className="w-full max-w-[780px] h-full max-h-[620px] rounded-xl border shadow-2xl overflow-hidden flex flex-col"
+            style={{
+              background: "var(--bg-app)",
+              borderColor: "var(--border-subtle)",
+            }}
+          >
+            <SettingsView
+              config={config}
+              runtimeInfo={runtimeInfo}
+              dictionaries={dictionaries}
+              initialSection={settingsSection}
+              onRefreshDictionaries={handleRefreshDictionaries}
+              onConfigSaved={(saved) => {
+                setConfig(saved);
+                if (saved.disable_mini_mode) {
+                  setMode("workspace");
+                }
+                setAppearancePreview({});
+                api.getRuntimeInfo().then(setRuntimeInfo).catch(() => {});
+              }}
+              onPreviewAppearance={(patch) =>
+                setAppearancePreview((prev) => ({ ...prev, ...patch }))
+              }
+              onResetPreview={resetAppearancePreview}
+              onBack={() => setSettingsOpen(false)}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }
