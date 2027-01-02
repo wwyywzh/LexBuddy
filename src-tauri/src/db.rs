@@ -145,6 +145,14 @@ impl Database {
                 response_md TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS online_dict_cache (
+                source_id TEXT NOT NULL,
+                word_lower TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (source_id, word_lower)
+            );
             ",
         )?;
 
@@ -982,6 +990,45 @@ impl Database {
         conn.execute("DELETE FROM ai_cache", [])?;
         Ok(())
     }
+
+    pub fn get_online_dict_cache(&self, source_id: &str, word_lower: &str) -> Option<String> {
+        let conn = self.read_conn.lock().unwrap();
+        match conn.query_row(
+            "SELECT payload_json FROM online_dict_cache WHERE source_id = ?1 AND word_lower = ?2",
+            params![source_id, word_lower],
+            |r| r.get(0),
+        ) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => {
+                eprintln!("[LexBuddy] get_online_dict_cache error: {}", e);
+                None
+            }
+        }
+    }
+
+    pub fn put_online_dict_cache(
+        &self,
+        source_id: &str,
+        word_lower: &str,
+        payload_json: &str,
+    ) -> Result<()> {
+        let conn = self.write_conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO online_dict_cache (source_id, word_lower, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(source_id, word_lower) DO UPDATE SET payload_json = ?3, created_at = ?4",
+            params![source_id, word_lower, payload_json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_online_dict_cache(&self) -> Result<()> {
+        let conn = self.write_conn.lock().unwrap();
+        conn.execute("DELETE FROM online_dict_cache", [])?;
+        Ok(())
+    }
 }
 
 fn csv_escape_field(val: &str) -> String {
@@ -1718,6 +1765,39 @@ mod tests {
             is_portable: true,
         })?;
         assert!(db.import_vocab_from_file(&dir.join("big.txt")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_online_dict_cache_crud() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("lexbuddy_online_cache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data"))?;
+        let db = Database::open(AppPaths {
+            exe_path: dir.join("LexBuddy.exe"),
+            exe_dir: dir.clone(),
+            data_dir: dir.join("data"),
+            webview_dir: dir.join("data/webview2"),
+            local_dicts_dir: dir.join("dicts"),
+            db_path: dir.join("data/lexbuddy.db"),
+            config_path: dir.join("data/config.json"),
+            is_portable: true,
+        })?;
+        assert!(db.get_online_dict_cache("free_dict", "hello").is_none());
+        db.put_online_dict_cache("free_dict", "hello", r#"[{"headword":"hello"}]"#)?;
+        assert_eq!(
+            db.get_online_dict_cache("free_dict", "hello").as_deref(),
+            Some(r#"[{"headword":"hello"}]"#)
+        );
+        db.put_online_dict_cache("free_dict", "hello", r#"[{"headword":"hello2"}]"#)?;
+        assert_eq!(
+            db.get_online_dict_cache("free_dict", "hello").as_deref(),
+            Some(r#"[{"headword":"hello2"}]"#)
+        );
+        db.clear_online_dict_cache()?;
+        assert!(db.get_online_dict_cache("free_dict", "hello").is_none());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

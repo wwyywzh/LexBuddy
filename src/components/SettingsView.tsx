@@ -9,7 +9,9 @@ import {
   Eye,
   EyeOff,
   Globe,
+  Languages,
   Palette,
+  Plus,
   RefreshCw,
   Save,
   Settings2,
@@ -19,6 +21,7 @@ import {
 } from "lucide-react";
 import { api } from "../lib/tauri";
 import { DictionaryLibrary } from "./DictionaryLibrary";
+import { isValidWebDictTemplate } from "./OnlineDictCard";
 import type {
   AppConfig,
   ColorTheme,
@@ -29,7 +32,7 @@ import type {
   UpdateProgressEvent,
 } from "../types";
 
-export type SettingsSection = "general" | "dictionaries" | "ai" | "network" | "updater";
+export type SettingsSection = "general" | "dictionaries" | "online" | "ai" | "network" | "updater";
 
 interface SettingsViewProps {
   config: AppConfig;
@@ -40,6 +43,7 @@ interface SettingsViewProps {
   onConfigSaved: (cfg: AppConfig) => void;
   onPreviewAppearance: (patch: Partial<Pick<AppConfig, "theme" | "color_theme" | "font_size">>) => void;
   onResetPreview: () => void;
+  onOnlineCacheCleared?: () => void;
   onBack?: () => void;
 }
 
@@ -74,6 +78,7 @@ export function SettingsView({
   onConfigSaved,
   onPreviewAppearance,
   onResetPreview,
+  onOnlineCacheCleared,
   onBack,
 }: SettingsViewProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
@@ -87,6 +92,10 @@ export function SettingsView({
 
   const [testingAi, setTestingAi] = useState(false);
   const [aiTestMsg, setAiTestMsg] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  const [newWebName, setNewWebName] = useState("");
+  const [newWebUrl, setNewWebUrl] = useState("");
+  const [newWebLang, setNewWebLang] = useState<"en" | "ja" | "all">("en");
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
@@ -113,6 +122,7 @@ export function SettingsView({
       prev.disable_mini_mode === config.disable_mini_mode &&
       prev.mini_max_dicts === config.mini_max_dicts &&
       JSON.stringify(prev.network) === JSON.stringify(config.network) &&
+      JSON.stringify(prev.online_dict) === JSON.stringify(config.online_dict) &&
       JSON.stringify(prev.ai) === JSON.stringify(config.ai) &&
       JSON.stringify(prev.updater) === JSON.stringify(config.updater);
 
@@ -236,6 +246,53 @@ export function SettingsView({
     showToast(true, "已清空本地 AI 释义缓存");
   };
 
+  const handleClearOnlineCache = async () => {
+    try {
+      await api.clearOnlineDictCache();
+      onOnlineCacheCleared?.();
+      showToast(true, "已清空在线词典缓存");
+    } catch (e) {
+      showToast(false, `清空缓存失败：${String(e)}`);
+    }
+  };
+
+  const handleAddWebDict = () => {
+    const name = newWebName.trim();
+    const url = newWebUrl.trim();
+    if (!name) {
+      showToast(false, "请填写词典名称");
+      return;
+    }
+    const validation = isValidWebDictTemplate(url);
+    if (!validation.ok) {
+      showToast(false, validation.reason);
+      return;
+    }
+    const id =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? `custom-${crypto.randomUUID().slice(0, 8)}`
+        : `custom-${Date.now()}`;
+    setDraft((prev) => ({
+      ...prev,
+      online_dict: {
+        ...prev.online_dict,
+        web_dicts: [
+          ...(prev.online_dict.web_dicts ?? []),
+          {
+            id,
+            name,
+            url_template: url,
+            enabled: true,
+            lang: newWebLang,
+          },
+        ],
+      },
+    }));
+    setNewWebName("");
+    setNewWebUrl("");
+    setNewWebLang("en");
+  };
+
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
     setUpdateError(null);
@@ -339,6 +396,7 @@ export function SettingsView({
             [
               ["general", "外观与常规", Palette],
               ["dictionaries", "词典管理", BookOpen],
+              ["online", "在线词典", Languages],
               ["ai", "AI 配置", Sparkles],
               ["network", "网络代理", Globe],
               ["updater", "在线升级", Download],
@@ -640,6 +698,278 @@ export function SettingsView({
           </div>
         )}
 
+        {section === "online" && (
+          <div className="w-full space-y-3">
+            <div
+              className="rounded-xl border p-4 space-y-3.5"
+              style={{ background: "var(--bg-card)", borderColor: "var(--border-subtle)" }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-sm">
+                  <Languages className="w-4 h-4" style={{ color: "var(--accent)" }} />
+                  <span>在线词典 API</span>
+                </div>
+                <label className="inline-flex items-center gap-2 cursor-pointer text-xs">
+                  <input
+                    type="checkbox"
+                    checked={draft.online_dict.enabled}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        online_dict: { ...draft.online_dict, enabled: e.target.checked },
+                      })
+                    }
+                    className="accent-blue-600"
+                  />
+                  <span>启用在线词典卡片</span>
+                </label>
+              </div>
+
+              <div
+                className={`space-y-3.5 ${!draft.online_dict.enabled ? "opacity-50 pointer-events-none" : ""}`}
+              >
+                <label className="space-y-1 block">
+                  <span style={{ color: "var(--text-secondary)" }}>自动触发策略</span>
+                  <select
+                    disabled={!draft.online_dict.enabled}
+                    value={draft.online_dict.trigger_mode}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        online_dict: { ...draft.online_dict, trigger_mode: e.target.value },
+                      })
+                    }
+                    className={inputCls}
+                    style={inputStyle}
+                  >
+                    <option value="fallback">仅在本地词典无结果时自动查询（推荐）</option>
+                    <option value="always">每次查词同时查询在线词典</option>
+                    <option value="manual">仅手动点击触发</option>
+                  </select>
+                </label>
+
+                <div className="space-y-2 pt-1">
+                  <div style={{ color: "var(--text-secondary)" }}>启用接口</div>
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!draft.online_dict.enabled}
+                      checked={draft.online_dict.enable_en_api}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          online_dict: { ...draft.online_dict, enable_en_api: e.target.checked },
+                        })
+                      }
+                      className="accent-blue-600 mt-0.5"
+                    />
+                    <span>
+                      <span className="font-medium">Free Dictionary（英英）</span>
+                      <span className="block text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        官方免 Key 接口，含音标、真人发音音频、释义与例句。
+                      </span>
+                    </span>
+                  </label>
+
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!draft.online_dict.enabled}
+                      checked={draft.online_dict.enable_ja_api}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          online_dict: { ...draft.online_dict, enable_ja_api: e.target.checked },
+                        })
+                      }
+                      className="accent-blue-600 mt-0.5"
+                    />
+                    <span>
+                      <span className="font-medium">Jisho（日英）</span>
+                      <span className="block text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        基于 JMdict，支持假名读音、常用词与 JLPT 等级标签。
+                      </span>
+                    </span>
+                  </label>
+
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!draft.online_dict.enabled}
+                      checked={Boolean(draft.online_dict.enable_youdao_api)}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          online_dict: { ...draft.online_dict, enable_youdao_api: e.target.checked },
+                        })
+                      }
+                      className="accent-blue-600 mt-0.5"
+                    />
+                    <span>
+                      <span className="font-medium">有道词典（英汉 / 日汉，实验性）</span>
+                      <span className="block text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        默认关闭。使用公开非官方 JSON 接口，可能触发限流或 403；建议配合本地缓存使用。
+                      </span>
+                    </span>
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t" style={{ borderColor: "var(--border-subtle)" }}>
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!draft.online_dict.enabled}
+                      checked={draft.online_dict.cache_enabled}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          online_dict: { ...draft.online_dict, cache_enabled: e.target.checked },
+                        })
+                      }
+                      className="accent-blue-600"
+                    />
+                    <span>将在线释义缓存到本地 SQLite</span>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={!draft.online_dict.enabled}
+                    onClick={handleClearOnlineCache}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg cursor-pointer"
+                    style={{ background: "var(--bg-tag)", color: "var(--text-secondary)" }}
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>清空在线缓存</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Web Dictionary URL Templates */}
+            <div
+              className="rounded-xl border p-4 space-y-3"
+              style={{ background: "var(--bg-card)", borderColor: "var(--border-subtle)" }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-sm">
+                  <ExternalLink className="w-4 h-4" style={{ color: "var(--accent)" }} />
+                  <span>网页词典 URL 模板</span>
+                </div>
+                <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  使用 <code className="font-mono">{"{word}"}</code> 作为词条占位符
+                </span>
+              </div>
+
+              <div className="space-y-1.5">
+                {(draft.online_dict.web_dicts ?? []).map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg border"
+                    style={{ background: "var(--bg-app)", borderColor: "var(--border-subtle)" }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={item.enabled}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          online_dict: {
+                            ...draft.online_dict,
+                            web_dicts: (draft.online_dict.web_dicts ?? []).map((w) =>
+                              w.id === item.id ? { ...w, enabled: e.target.checked } : w,
+                            ),
+                          },
+                        })
+                      }
+                      className="accent-blue-600 shrink-0"
+                    />
+                    <span className="font-medium shrink-0">{item.name}</span>
+                    <span
+                      className="text-[10px] px-1.5 py-0.5 rounded uppercase shrink-0"
+                      style={{ background: "var(--bg-tag)", color: "var(--text-muted)" }}
+                    >
+                      {item.lang === "ja" ? "JA" : item.lang === "en" ? "EN" : "ALL"}
+                    </span>
+                    <span
+                      className="flex-1 min-w-0 truncate font-mono text-[11px]"
+                      style={{ color: "var(--text-muted)" }}
+                      title={item.url_template}
+                    >
+                      {item.url_template}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          online_dict: {
+                            ...draft.online_dict,
+                            web_dicts: (draft.online_dict.web_dicts ?? []).filter((w) => w.id !== item.id),
+                          },
+                        })
+                      }
+                      title="删除模板"
+                      className="p-1 rounded hover:text-rose-500 cursor-pointer shrink-0"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-[120px_76px_1fr_auto] gap-2 pt-1">
+                <input
+                  type="text"
+                  value={newWebName}
+                  onChange={(e) => setNewWebName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      handleAddWebDict();
+                    }
+                  }}
+                  placeholder="词典名称"
+                  className={compactInputCls}
+                  style={inputStyle}
+                />
+                <select
+                  value={newWebLang}
+                  onChange={(e) => setNewWebLang(e.target.value as "en" | "ja" | "all")}
+                  className={compactInputCls}
+                  style={inputStyle}
+                >
+                  <option value="en">英语</option>
+                  <option value="ja">日语</option>
+                  <option value="all">通用</option>
+                </select>
+                <input
+                  type="text"
+                  value={newWebUrl}
+                  onChange={(e) => setNewWebUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      handleAddWebDict();
+                    }
+                  }}
+                  placeholder="https://example.com/dict?q={word}"
+                  className={`${compactInputCls} font-mono`}
+                  style={inputStyle}
+                />
+                <button
+                  type="button"
+                  onClick={handleAddWebDict}
+                  className="inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded-lg font-medium cursor-pointer shrink-0"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>添加</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {section === "network" && (
           <div className="w-full space-y-3">
             <div
@@ -652,7 +982,7 @@ export function SettingsView({
               </div>
 
               <p style={{ color: "var(--text-muted)" }}>
-                统一控制 LexBuddy 的对外网络请求（OpenAI Compatible API 与 GitHub 在线升级），支持 Clash、v2rayN、sing-box 等本地代理端口。
+                统一控制 LexBuddy 的对外网络请求（在线词典 API、OpenAI Compatible API 与 GitHub 在线升级），支持 Clash、v2rayN、sing-box 等本地代理端口。
               </p>
 
               {/* Mode Selector */}
@@ -711,6 +1041,21 @@ export function SettingsView({
               {/* Scope Toggles */}
               <div className="space-y-2 pt-1">
                 <div style={{ color: "var(--text-secondary)" }}>代理生效范围</div>
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={draft.network.apply_to_online_dict}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        network: { ...draft.network, apply_to_online_dict: e.target.checked },
+                      })
+                    }
+                    className="accent-blue-600"
+                  />
+                  <span>应用于在线词典 API 请求（Free Dictionary、Jisho、有道）</span>
+                </label>
+
                 <label className="flex items-center gap-2.5 cursor-pointer">
                   <input
                     type="checkbox"

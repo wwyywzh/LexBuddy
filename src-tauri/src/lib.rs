@@ -4,6 +4,7 @@ pub mod config;
 pub mod db;
 pub mod mdx;
 pub mod net;
+pub mod online_dict;
 pub mod paths;
 pub mod theme_icon;
 pub mod updater;
@@ -46,6 +47,7 @@ pub struct AppState {
     pub hotkey_error: Mutex<Option<String>>,
     pub pending_open: Mutex<Option<PendingOpen>>,
     pub ai_cancel_tx: Mutex<tokio::sync::watch::Sender<String>>,
+    pub online_cancel_tx: Mutex<tokio::sync::watch::Sender<String>>,
     pub ai_http_client: Mutex<Option<(NetworkConfig, reqwest::Client)>>,
     pub current_is_dark: AtomicBool,
     pub allow_exit: AtomicBool,
@@ -938,6 +940,51 @@ fn clear_ai_cache(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn lookup_online_dicts(
+    state: State<'_, AppState>,
+    request_id: String,
+    query: String,
+    bypass_cache: Option<bool>,
+) -> Result<online_dict::OnlineLookupResponse, String> {
+    let (cfg, net_cfg) = {
+        let guard = state.config.lock().unwrap();
+        (guard.online_dict.clone(), guard.network.clone())
+    };
+    let cancel_rx = {
+        let tx = state.online_cancel_tx.lock().unwrap();
+        online_dict::begin_online_request(&tx, &request_id)
+    };
+    let db = state.db.clone();
+    let bypass = bypass_cache.unwrap_or(false);
+    online_dict::lookup_online_dicts(db, cfg, net_cfg, request_id, query, bypass, cancel_rx)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cancel_online_dict(state: State<'_, AppState>) {
+    let tx = state.online_cancel_tx.lock().unwrap();
+    online_dict::cancel_active_online_request(&tx);
+}
+
+#[tauri::command]
+fn clear_online_dict_cache(state: State<'_, AppState>) -> Result<(), String> {
+    state.db.clear_online_dict_cache().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn fetch_online_audio(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<tauri::ipc::Response, String> {
+    let net_cfg = state.config.lock().unwrap().network.clone();
+    let (_mime, bytes) = online_dict::fetch_online_audio(net_cfg, url)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
 async fn check_update(
     state: State<'_, AppState>,
     updater_config: Option<UpdaterConfig>,
@@ -990,6 +1037,7 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
     let initial_is_dark = config.theme == "dark";
 
     let (ai_cancel_tx, _) = tokio::sync::watch::channel(String::new());
+    let (online_cancel_tx, _) = tokio::sync::watch::channel(String::new());
 
     let app_state = AppState {
         paths,
@@ -1004,6 +1052,7 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
         hotkey_error: Mutex::new(None),
         pending_open: Mutex::new(None),
         ai_cancel_tx: Mutex::new(ai_cancel_tx),
+        online_cancel_tx: Mutex::new(online_cancel_tx),
         ai_http_client: Mutex::new(None),
         current_is_dark: AtomicBool::new(initial_is_dark),
         allow_exit: AtomicBool::new(false),
@@ -1190,6 +1239,10 @@ pub fn run(paths: AppPaths, start_minimized_arg: bool) {
             test_ai_config,
             test_network_proxy,
             clear_ai_cache,
+            lookup_online_dicts,
+            cancel_online_dict,
+            clear_online_dict_cache,
+            fetch_online_audio,
             check_update,
             install_portable_update,
         ])

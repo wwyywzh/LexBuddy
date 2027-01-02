@@ -21,6 +21,25 @@ export interface NetworkConfig {
   proxy_url: string;
   apply_to_ai: boolean;
   apply_to_updater: boolean;
+  apply_to_online_dict: boolean;
+}
+
+export interface WebDictTemplate {
+  id: string;
+  name: string;
+  url_template: string;
+  enabled: boolean;
+  lang: "en" | "ja" | "all" | string;
+}
+
+export interface OnlineDictConfig {
+  enabled: boolean;
+  trigger_mode: "fallback" | "always" | "manual" | string;
+  enable_en_api: boolean;
+  enable_ja_api: boolean;
+  enable_youdao_api: boolean;
+  cache_enabled: boolean;
+  web_dicts: WebDictTemplate[];
 }
 
 export type ColorTheme = "cobalt" | "emerald" | "violet" | "amber" | "rose" | "slate";
@@ -39,13 +58,14 @@ export interface AppConfig {
   disable_mini_mode: boolean;
   mini_max_dicts: number;
   network: NetworkConfig;
+  online_dict: OnlineDictConfig;
   ai: AiConfig;
   updater: UpdaterConfig;
 }
 
 export interface PendingOpen {
   mode: "mini" | "workspace" | string | null;
-  settings_section: "general" | "dictionaries" | "network" | "ai" | "updater" | string | null;
+  settings_section: "general" | "dictionaries" | "online" | "network" | "ai" | "updater" | string | null;
 }
 
 export interface RuntimeInfo {
@@ -134,4 +154,39 @@ export interface AiAskResult {
   full_text: string;
   from_cache: boolean;
   cancelled: boolean;
+}
+
+export interface OnlineDefinitionItem {
+  definition: string;
+  example: string | null;
+}
+
+export interface OnlineMeaningGroup {
+  part_of_speech: string;
+  definitions: OnlineDefinitionItem[];
+}
+
+export interface OnlineEntry {
+  headword: string;
+  reading: string | null;
+  phonetic: string | null;
+  audio_url: string | null;
+  tags: string[];
+  meanings: OnlineMeaningGroup[];
+}
+
+export interface OnlineDictResult {
+  source_id: string;
+  source_name: string;
+  lang: string;
+  entries: OnlineEntry[];
+  from_cache: boolean;
+  error: string | null;
+}
+
+export interface OnlineLookupResponse {
+  request_id: string;
+  cancelled: boolean;
+  detected_lang: "en" | "ja" | "unknown" | string;
+  results: OnlineDictResult[];
 }

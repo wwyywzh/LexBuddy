@@ -61,6 +61,7 @@ pub struct NetworkConfig {
     pub proxy_url: String,
     pub apply_to_ai: bool,
     pub apply_to_updater: bool,
+    pub apply_to_online_dict: bool,
 }
 
 impl Default for NetworkConfig {
@@ -70,6 +71,154 @@ impl Default for NetworkConfig {
             proxy_url: String::new(),
             apply_to_ai: true,
             apply_to_updater: true,
+            apply_to_online_dict: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebDictTemplate {
+    pub id: String,
+    pub name: String,
+    /// URL template containing `{word}`, e.g. "https://dictionary.cambridge.org/dictionary/english/{word}"
+    pub url_template: String,
+    pub enabled: bool,
+    /// "en" | "ja" | "all"
+    pub lang: String,
+}
+
+impl Default for WebDictTemplate {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            url_template: String::new(),
+            enabled: true,
+            lang: "all".to_string(),
+        }
+    }
+}
+
+/// Validate that a web dictionary URL template uses http/https, has no embedded credentials,
+/// and does not allow `{word}` inside the URL host/authority.
+pub fn is_safe_web_dict_url_template(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.contains("{word}") {
+        return false;
+    }
+    let sentinel = trimmed.replace("{word}", "lexbuddyprobe");
+    let Ok(parsed) = reqwest::Url::parse(&sentinel) else {
+        return false;
+    };
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if host.is_empty() || host.contains("lexbuddyprobe") {
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OnlineDictConfig {
+    pub enabled: bool,
+    /// "fallback" (auto when local MDX misses) | "always" | "manual"
+    pub trigger_mode: String,
+    pub enable_en_api: bool,
+    pub enable_ja_api: bool,
+    /// Optional unofficial Youdao API (EN-ZH / JA-ZH), default off.
+    pub enable_youdao_api: bool,
+    pub cache_enabled: bool,
+    pub web_dicts: Vec<WebDictTemplate>,
+}
+
+impl Default for OnlineDictConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            trigger_mode: "fallback".to_string(),
+            enable_en_api: true,
+            enable_ja_api: true,
+            enable_youdao_api: false,
+            cache_enabled: true,
+            web_dicts: vec![
+                WebDictTemplate {
+                    id: "cambridge-en".to_string(),
+                    name: "剑桥英英".to_string(),
+                    url_template: "https://dictionary.cambridge.org/dictionary/english/{word}".to_string(),
+                    enabled: true,
+                    lang: "en".to_string(),
+                },
+                WebDictTemplate {
+                    id: "cambridge-zhs".to_string(),
+                    name: "剑桥英汉".to_string(),
+                    url_template: "https://dictionary.cambridge.org/zhs/%E8%AF%8D%E5%85%B8/%E8%8B%B1%E8%AF%AD-%E6%B1%89%E8%AF%AD-%E7%AE%80%E4%BD%93/{word}".to_string(),
+                    enabled: true,
+                    lang: "en".to_string(),
+                },
+                WebDictTemplate {
+                    id: "bing-dict".to_string(),
+                    name: "必应词典".to_string(),
+                    url_template: "https://www.bing.com/dict/search?q={word}".to_string(),
+                    enabled: true,
+                    lang: "en".to_string(),
+                },
+                WebDictTemplate {
+                    id: "youdao-en".to_string(),
+                    name: "有道英汉".to_string(),
+                    url_template: "https://www.youdao.com/result?word={word}&lang=en".to_string(),
+                    enabled: true,
+                    lang: "en".to_string(),
+                },
+                WebDictTemplate {
+                    id: "iciba-en".to_string(),
+                    name: "金山词霸".to_string(),
+                    url_template: "https://www.iciba.com/word?w={word}".to_string(),
+                    enabled: true,
+                    lang: "en".to_string(),
+                },
+                WebDictTemplate {
+                    id: "hujiang-ja".to_string(),
+                    name: "沪江小D(日中)".to_string(),
+                    url_template: "https://dict.hjenglish.com/jp/jc/{word}".to_string(),
+                    enabled: true,
+                    lang: "ja".to_string(),
+                },
+                WebDictTemplate {
+                    id: "youdao-ja".to_string(),
+                    name: "有道日汉".to_string(),
+                    url_template: "https://www.youdao.com/result?word={word}&lang=ja".to_string(),
+                    enabled: true,
+                    lang: "ja".to_string(),
+                },
+                WebDictTemplate {
+                    id: "weblio-cjjc".to_string(),
+                    name: "Weblio日中".to_string(),
+                    url_template: "https://cjjc.weblio.jp/content/{word}".to_string(),
+                    enabled: true,
+                    lang: "ja".to_string(),
+                },
+                WebDictTemplate {
+                    id: "weblio-ja".to_string(),
+                    name: "Weblio(国语)".to_string(),
+                    url_template: "https://www.weblio.jp/content/{word}".to_string(),
+                    enabled: true,
+                    lang: "ja".to_string(),
+                },
+                WebDictTemplate {
+                    id: "moji-ja".to_string(),
+                    name: "MOJi辞书".to_string(),
+                    url_template: "https://www.mojidict.com/searchText/{word}".to_string(),
+                    enabled: true,
+                    lang: "ja".to_string(),
+                },
+            ],
         }
     }
 }
@@ -97,6 +246,7 @@ pub struct AppConfig {
     /// Number of dictionaries to show in mini mode (clamped to 1..=3)
     pub mini_max_dicts: u32,
     pub network: NetworkConfig,
+    pub online_dict: OnlineDictConfig,
     pub ai: AiConfig,
     pub updater: UpdaterConfig,
 }
@@ -116,6 +266,7 @@ impl Default for AppConfig {
             disable_mini_mode: false,
             mini_max_dicts: 1,
             network: NetworkConfig::default(),
+            online_dict: OnlineDictConfig::default(),
             ai: AiConfig::default(),
             updater: UpdaterConfig::default(),
         }
@@ -130,6 +281,32 @@ impl AppConfig {
         } else if self.default_window_mode != "workspace" && self.default_window_mode != "mini" {
             self.default_window_mode = "mini".to_string();
         }
+        match self.online_dict.trigger_mode.as_str() {
+            "fallback" | "always" | "manual" => {}
+            _ => self.online_dict.trigger_mode = "fallback".to_string(),
+        }
+        self.online_dict.web_dicts = self
+            .online_dict
+            .web_dicts
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, mut w)| {
+                w.name = w.name.trim().to_string();
+                w.url_template = w.url_template.trim().to_string();
+                if w.name.is_empty() || !is_safe_web_dict_url_template(&w.url_template) {
+                    return None;
+                }
+                if w.id.trim().is_empty() {
+                    w.id = format!("web-{}", idx + 1);
+                }
+                w.lang = match w.lang.trim().to_ascii_lowercase().as_str() {
+                    "en" => "en".to_string(),
+                    "ja" => "ja".to_string(),
+                    _ => "all".to_string(),
+                };
+                Some(w)
+            })
+            .collect();
         self
     }
 
@@ -223,5 +400,38 @@ mod tests {
         assert_eq!(no_mini.default_window_mode, "workspace");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_online_dict_normalization_and_url_safety() {
+        assert!(is_safe_web_dict_url_template("https://example.com/dict?q={word}"));
+        assert!(is_safe_web_dict_url_template("https://dictionary.cambridge.org/zhs/%E8%AF%8D%E5%85%B8/%E8%8B%B1%E8%AF%AD-%E6%B1%89%E8%AF%AD-%E7%AE%80%E4%BD%93/{word}"));
+        assert!(!is_safe_web_dict_url_template("javascript:alert('{word}')"));
+        assert!(!is_safe_web_dict_url_template("https://{word}.example.com/"));
+        assert!(!is_safe_web_dict_url_template("https://user:pass@example.com/{word}"));
+        assert!(!is_safe_web_dict_url_template("https://example.com/no-placeholder"));
+
+        let partial = r#"{
+            "online_dict": {
+                "trigger_mode": "invalid_mode",
+                "web_dicts": [
+                    { "name": "Valid", "url_template": "  https://example.com/?q={word}  " },
+                    { "name": "BadScheme", "url_template": "file:///etc/{word}" },
+                    { "name": "BadHost", "url_template": "https://{word}/search" }
+                ]
+            }
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(partial).unwrap();
+        let norm = cfg.normalized();
+        assert_eq!(norm.online_dict.trigger_mode, "fallback");
+        assert!(!norm.online_dict.enable_youdao_api);
+        assert_eq!(norm.online_dict.web_dicts.len(), 1);
+        assert_eq!(norm.online_dict.web_dicts[0].id, "web-1");
+        assert!(norm.online_dict.web_dicts[0].enabled);
+        assert_eq!(norm.online_dict.web_dicts[0].lang, "all");
+        assert_eq!(
+            norm.online_dict.web_dicts[0].url_template,
+            "https://example.com/?q={word}"
+        );
     }
 }

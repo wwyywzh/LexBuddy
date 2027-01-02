@@ -8,6 +8,7 @@ import type {
   DictionaryInfo,
   HistoryItem,
   NetworkConfig,
+  OnlineLookupResponse,
   PendingOpen,
   RuntimeInfo,
   SuggestionItem,
@@ -86,6 +87,17 @@ export const api = {
   testNetworkProxy: (networkConfig: NetworkConfig) =>
     invoke<string>("test_network_proxy", { networkConfig }),
   clearAiCache: () => invoke<void>("clear_ai_cache"),
+
+  lookupOnlineDicts: (requestId: string, query: string, bypassCache = false) =>
+    invoke<OnlineLookupResponse>("lookup_online_dicts", {
+      requestId,
+      query,
+      bypassCache,
+    }),
+  cancelOnlineDict: () => invoke<void>("cancel_online_dict"),
+  clearOnlineDictCache: () => invoke<void>("clear_online_dict_cache"),
+  fetchOnlineAudio: (url: string) =>
+    invoke<ArrayBuffer>("fetch_online_audio", { url }),
 
   checkUpdate: (updaterConfig?: UpdaterConfig, networkConfig?: NetworkConfig) =>
     invoke<UpdateCheckResult>("check_update", { updaterConfig, networkConfig }),

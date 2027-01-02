@@ -22,6 +22,11 @@ import {
 import { AiCard } from "./components/AiCard";
 import { BrandIcon } from "./components/BrandIcon";
 import { MdxSandbox } from "./components/MdxSandbox";
+import {
+  OnlineDictCard,
+  hasMatchingOnlineApi,
+  type OnlineDictStatus,
+} from "./components/OnlineDictCard";
 import { SettingsView, type SettingsSection } from "./components/SettingsView";
 import { api } from "./lib/tauri";
 import type {
@@ -29,6 +34,7 @@ import type {
   DefinitionResult,
   DictionaryInfo,
   HistoryItem,
+  OnlineDictResult,
   RuntimeInfo,
   SuggestionItem,
   VocabItem,
@@ -36,6 +42,19 @@ import type {
 
 type WindowMode = "mini" | "workspace";
 type NavTab = "lookup" | "vocab";
+
+const SETTINGS_SECTIONS: readonly SettingsSection[] = [
+  "general",
+  "dictionaries",
+  "online",
+  "ai",
+  "network",
+  "updater",
+];
+
+function isSettingsSection(value: unknown): value is SettingsSection {
+  return typeof value === "string" && (SETTINGS_SECTIONS as readonly string[]).includes(value);
+}
 
 function looksLikeSentence(text: string): boolean {
   const trimmed = text.trim();
@@ -80,6 +99,11 @@ export default function App() {
   const [aiFromCache, setAiFromCache] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const activeAiReqRef = useRef<string>("");
+  const [onlineResults, setOnlineResults] = useState<OnlineDictResult[]>([]);
+  const [onlineStatus, setOnlineStatus] = useState<OnlineDictStatus>("idle");
+  const [onlineError, setOnlineError] = useState<string | null>(null);
+  const activeOnlineReqRef = useRef<string>("");
+  const onlineSeqRef = useRef<number>(0);
   const suggestSeqRef = useRef<number>(0);
   const lookupSeqRef = useRef<number>(0);
 
@@ -152,13 +176,7 @@ export default function App() {
             ? "workspace"
             : "mini";
       setMode(targetMode);
-      if (
-        pending?.settings_section === "updater" ||
-        pending?.settings_section === "ai" ||
-        pending?.settings_section === "network" ||
-        pending?.settings_section === "dictionaries" ||
-        pending?.settings_section === "general"
-      ) {
+      if (isSettingsSection(pending?.settings_section)) {
         setSettingsSection(pending.settings_section);
         setSettingsOpen(true);
       }
@@ -232,13 +250,7 @@ export default function App() {
     unlisteners.push(
       listen<string>("app://open-settings", (e) => {
         setMode("workspace");
-        if (
-          e.payload === "updater" ||
-          e.payload === "ai" ||
-          e.payload === "network" ||
-          e.payload === "dictionaries" ||
-          e.payload === "general"
-        ) {
+        if (isSettingsSection(e.payload)) {
           setSettingsSection(e.payload);
         }
         setSettingsOpen(true);
@@ -338,6 +350,38 @@ export default function App() {
     [],
   );
 
+  const triggerOnlineDict = useCallback((targetQuery: string, bypassCache = false) => {
+    const cleaned = targetQuery.trim();
+    if (!cleaned) return;
+    if (!hasMatchingOnlineApi(config?.online_dict, cleaned)) {
+      setOnlineResults([]);
+      setOnlineError(null);
+      setOnlineStatus("idle");
+      return;
+    }
+    const reqId = `on-${++onlineSeqRef.current}`;
+    activeOnlineReqRef.current = reqId;
+    setOnlineResults([]);
+    setOnlineError(null);
+    setOnlineStatus("loading");
+    api
+      .lookupOnlineDicts(reqId, cleaned, bypassCache)
+      .then((res) => {
+        if (activeOnlineReqRef.current !== reqId) return;
+        if (!res.cancelled) {
+          setOnlineResults(res.results);
+          setOnlineStatus("done");
+        } else {
+          setOnlineStatus("idle");
+        }
+      })
+      .catch((err) => {
+        if (activeOnlineReqRef.current !== reqId) return;
+        setOnlineError(String(err));
+        setOnlineStatus("error");
+      });
+  }, [config]);
+
   const performLookup = useCallback(
     async (rawWord: string) => {
       const cleaned = rawWord.trim();
@@ -349,23 +393,40 @@ export default function App() {
       setNav("lookup");
       setLookingUp(true);
 
-      // Reset & cancel any in-flight AI stream for previous query
+      // Reset & cancel any in-flight AI stream and online dict request for previous query
       activeAiReqRef.current = "";
+      activeOnlineReqRef.current = "";
       setAiContent("");
       setAiError(null);
       setAiFromCache(false);
       setAiLoading(false);
+      setOnlineResults([]);
+      setOnlineError(null);
+      setOnlineStatus("idle");
 
       try {
         const [defs] = await Promise.all([
           api.lookupWord(cleaned),
           api.cancelAiStream().catch(() => {}),
+          api.cancelOnlineDict().catch(() => {}),
         ]);
         if (seq !== lookupSeqRef.current) return;
         setDefinitions(defs);
         const hist = await api.getHistory(50);
         if (seq !== lookupSeqRef.current) return;
         setHistory(hist);
+
+        // Auto-trigger online dictionaries (EN/JA APIs) only for word-like queries with matching enabled API
+        if (
+          config?.online_dict?.enabled &&
+          !looksLikeSentence(cleaned) &&
+          hasMatchingOnlineApi(config.online_dict, cleaned)
+        ) {
+          const onlineMode = config.online_dict.trigger_mode;
+          if (onlineMode === "always" || (onlineMode === "fallback" && defs.length === 0)) {
+            triggerOnlineDict(cleaned, false);
+          }
+        }
 
         // Decide whether to auto-trigger AI according to user's trigger_mode
         if (config?.ai.enabled && config.ai.base_url.trim() && config.ai.model.trim()) {
@@ -381,7 +442,7 @@ export default function App() {
         }
       }
     },
-    [config, triggerAi],
+    [config, triggerAi, triggerOnlineDict],
   );
 
   const switchMode = async (next: WindowMode) => {
@@ -1044,6 +1105,19 @@ export default function App() {
                       />
                     )}
 
+                    {/* Built-in Online Dictionaries (Free Dictionary EN / Jisho JA / Youdao optional / Web URLs) */}
+                    {config?.online_dict?.enabled && (
+                      <OnlineDictCard
+                        query={activeQuery}
+                        config={config.online_dict}
+                        results={onlineResults}
+                        status={onlineStatus}
+                        error={onlineError}
+                        localLookingUp={lookingUp}
+                        onQuery={(bypass) => triggerOnlineDict(activeQuery, bypass)}
+                      />
+                    )}
+
                     {/* MDX Dictionary Cards */}
                     {lookingUp ? (
                       <div className="text-xs py-6 text-center" style={{ color: "var(--text-muted)" }}>
@@ -1140,7 +1214,7 @@ export default function App() {
                       >
                         <div>
                           {enabledDictCount === 0
-                            ? "本地尚未导入 MDX 词典（可使用上方 AI 语境解析，或先导入词典）。"
+                            ? "本地尚未导入 MDX 词典（可直接使用上方在线词典 / AI 解析，或导入本地词典）。"
                             : `本地词典未收录「${activeQuery}」。`}
                         </div>
                         {enabledDictCount === 0 && (
@@ -1245,6 +1319,9 @@ export default function App() {
                 setAppearancePreview((prev) => ({ ...prev, ...patch }))
               }
               onResetPreview={resetAppearancePreview}
+              onOnlineCacheCleared={() =>
+                setOnlineResults((prev) => prev.map((r) => ({ ...r, from_cache: false })))
+              }
               onBack={() => setSettingsOpen(false)}
             />
           </div>

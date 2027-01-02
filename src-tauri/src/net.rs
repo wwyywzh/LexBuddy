@@ -45,6 +45,30 @@ pub fn build_http_client(
     builder.build().context("创建 HTTP 客户端失败")
 }
 
+/// Like `build_http_client`, but refuses redirects that downgrade from HTTPS to HTTP.
+pub fn build_https_http_client(
+    net: &NetworkConfig,
+    enable_proxy_for_caller: bool,
+    timeout: Duration,
+    user_agent: Option<String>,
+) -> Result<reqwest::Client> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.url().scheme() != "https" {
+            attempt.error("拒绝非 HTTPS 重定向")
+        } else if attempt.previous().len() >= 5 {
+            attempt.error("重定向次数过多")
+        } else {
+            attempt.follow()
+        }
+    });
+    let builder = reqwest::Client::builder()
+        .connect_timeout(timeout.min(Duration::from_secs(15)))
+        .timeout(timeout)
+        .redirect(policy);
+    let builder = apply_proxy_config(builder, net, enable_proxy_for_caller, user_agent)?;
+    builder.build().context("创建 HTTPS 客户端失败")
+}
+
 /// Build a `reqwest::Client` for long-lived streaming responses (SSE / binary downloads):
 /// applies a connect timeout without a short total timeout so large downloads or slow
 /// streaming LLM responses are not aborted mid-stream.
